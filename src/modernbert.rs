@@ -12,15 +12,16 @@ use jero_core::{
 };
 
 use crate::kernels_compat::{
-    apply_rope_compat, bidirectional_attention_compat, geglu_compat, gelu_compat, layernorm_compat,
-    matvec_any, pool_sequence_compat, swiglu_compat,
+    add_bias_seq_inplace, apply_rope_seq_compat, bidirectional_attention_compat, geglu_compat,
+    gelu_compat, layernorm_seq_compat, layernorm_seq_inplace, matmul_any, pool_sequence_compat,
+    swiglu_compat,
 };
 use crate::weights::{
-    add_optional_bias, apply_optional_final_norm, attn_k_candidates, attn_norm_candidates,
-    attn_output_candidates, attn_q_candidates, attn_qkv_candidates, attn_v_candidates,
-    embed_encoder_sequence, ffn_down_candidates, ffn_gate_candidates, ffn_norm_candidates,
-    ffn_up_candidates, find_tensor_desc, infer_linear_out_dim, infer_num_labels_from_metadata,
-    maybe_finalize_embedding_output, project_classifier_logits_strict, resolve_optional_bias,
+    apply_optional_final_norm, attn_k_candidates, attn_norm_candidates, attn_output_candidates,
+    attn_q_candidates, attn_qkv_candidates, attn_v_candidates, embed_encoder_sequence,
+    ffn_down_candidates, ffn_gate_candidates, ffn_norm_candidates, ffn_up_candidates,
+    find_tensor_desc, infer_linear_out_dim, infer_num_labels_from_metadata,
+    maybe_finalize_embedding_output, project_classifier_logits_with_options, resolve_optional_bias,
     resolve_optional_norm, resolve_optional_tensor, resolve_required_norm, resolve_required_tensor,
 };
 
@@ -37,6 +38,10 @@ pub enum EncoderFfnActivation {
 
 /// Zero-KV bidirectional encoder and dense embedding recipe (`modernbert`, `bert`, `nomic-bert`,
 /// `bge`, `jina-bert`, `deberta-v3`).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "recipe flags represent orthogonal encoder architectural options"
+)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModernBertRecipe {
     /// Canonical `general.architecture` identifier.
@@ -69,6 +74,8 @@ pub struct ModernBertRecipe {
     pub use_alibi: bool,
     /// Default pooling mode when `embedding_output` is attached with [`EmbeddingPooling::None`].
     pub default_pooling: EmbeddingPooling,
+    /// Whether blocks apply Pre-Norm (`true` for `ModernBERT`) or Post-Norm (`false` for `BERT`/`BGE`/`Nomic-BERT`/`Jina-BERT`).
+    pub use_prenorm: bool,
 }
 
 impl Default for ModernBertRecipe {
@@ -79,7 +86,7 @@ impl Default for ModernBertRecipe {
 
 impl ModernBertRecipe {
     /// Creates a default `ModernBERT-base` recipe (22 layers, `768` hidden, alternating `128`-token
-    /// local and every-3rd-layer global `RoPE` bidirectional attention, `GeGLU`, mean pooling).
+    /// (`±64` radius) local and every-3rd-layer global `RoPE` bidirectional attention, `GeGLU`, mean pooling).
     #[must_use]
     pub const fn new_modernbert() -> Self {
         Self {
@@ -90,7 +97,7 @@ impl ModernBertRecipe {
             n_heads: 12,
             head_dim: 64,
             num_labels: 2,
-            local_window: Some(128),
+            local_window: Some(64),
             mean_pool: true,
             norm_eps: 1e-5,
             ffn_activation: EncoderFfnActivation::GeGlu,
@@ -98,10 +105,11 @@ impl ModernBertRecipe {
             rope_theta: 160_000.0,
             use_alibi: false,
             default_pooling: EmbeddingPooling::Mean,
+            use_prenorm: true,
         }
     }
 
-    /// Creates a default `BERT` encoder classification recipe (`[CLS]` pooling, global attention).
+    /// Creates a default `BERT` encoder classification recipe (`[CLS]` pooling, Post-Norm global attention).
     #[must_use]
     pub const fn new_bert() -> Self {
         Self {
@@ -120,10 +128,11 @@ impl ModernBertRecipe {
             rope_theta: 10_000.0,
             use_alibi: false,
             default_pooling: EmbeddingPooling::Cls,
+            use_prenorm: false,
         }
     }
 
-    /// Creates a default `DeBERTa-v3` encoder configuration (`[CLS]` pooling, global attention).
+    /// Creates a default `DeBERTa-v3` encoder configuration (`[CLS]` pooling, Post-Norm global attention).
     #[must_use]
     pub const fn new_deberta_v3() -> Self {
         Self {
@@ -142,10 +151,11 @@ impl ModernBertRecipe {
             rope_theta: 10_000.0,
             use_alibi: false,
             default_pooling: EmbeddingPooling::Cls,
+            use_prenorm: false,
         }
     }
 
-    /// Creates a default `Nomic-BERT` dense embedding recipe (`RoPE` + `SwiGLU` + `Mean` pooling).
+    /// Creates a default `Nomic-BERT` dense embedding recipe (Post-Norm `RoPE` + `SwiGLU` + `Mean` pooling).
     #[must_use]
     pub const fn new_nomic_bert() -> Self {
         Self {
@@ -164,10 +174,11 @@ impl ModernBertRecipe {
             rope_theta: 10_000.0,
             use_alibi: false,
             default_pooling: EmbeddingPooling::Mean,
+            use_prenorm: false,
         }
     }
 
-    /// Creates a default `BGE` dense embedding recipe (global bidirectional attention + `[CLS]` pooling).
+    /// Creates a default `BGE` dense embedding recipe (Post-Norm global bidirectional attention + `[CLS]` pooling).
     #[must_use]
     pub const fn new_bge() -> Self {
         Self {
@@ -186,10 +197,11 @@ impl ModernBertRecipe {
             rope_theta: 10_000.0,
             use_alibi: false,
             default_pooling: EmbeddingPooling::Cls,
+            use_prenorm: false,
         }
     }
 
-    /// Creates a default `Jina-BERT` dense embedding recipe (`ALiBi` + `GeGLU` + `Mean` pooling).
+    /// Creates a default `Jina-BERT` dense embedding recipe (Post-Norm `ALiBi` + `GeGLU` + `Mean` pooling).
     #[must_use]
     pub const fn new_jina_bert() -> Self {
         Self {
@@ -208,6 +220,7 @@ impl ModernBertRecipe {
             rope_theta: 10_000.0,
             use_alibi: true,
             default_pooling: EmbeddingPooling::Mean,
+            use_prenorm: false,
         }
     }
 
@@ -262,6 +275,12 @@ impl ModernBertRecipe {
         if let Some(labels) = infer_num_labels_from_metadata(meta, recipe.hidden_dim) {
             recipe.num_labels = labels;
         }
+        if matches!(arch, "modernbert" | "modernbert-reranker")
+            && let Some(sw) = meta.sliding_window()
+            && sw > 0
+        {
+            recipe.local_window = Some((sw / 2).max(1));
+        }
 
         Some(recipe)
     }
@@ -269,7 +288,11 @@ impl ModernBertRecipe {
     /// Returns the symmetric bidirectional attention window for `layer_idx` (`None` = global).
     #[must_use]
     pub const fn layer_window(&self, layer_idx: usize) -> Option<usize> {
-        if matches!(self.architecture.as_bytes(), b"modernbert") && layer_idx % 3 == 0 {
+        if matches!(
+            self.architecture.as_bytes(),
+            b"modernbert" | b"modernbert-reranker"
+        ) && layer_idx % 3 == 0
+        {
             None
         } else {
             self.local_window
@@ -292,8 +315,10 @@ impl ModernBertRecipe {
     }
 
     const fn layer_rope_theta(&self, layer_idx: usize) -> f32 {
-        if matches!(self.architecture.as_bytes(), b"modernbert")
-            && layer_idx % 3 != 0
+        if matches!(
+            self.architecture.as_bytes(),
+            b"modernbert" | b"modernbert-reranker"
+        ) && layer_idx % 3 != 0
             && self.rope_theta > 10_000.0
         {
             10_000.0
@@ -353,6 +378,7 @@ impl ModernBertRecipe {
             segment_ids,
             self.hidden_dim,
             add_sinusoidal_pos,
+            self.norm_eps,
         )?;
 
         for layer in 0..self.num_layers {
@@ -394,49 +420,54 @@ impl ModernBertRecipe {
         let mut k_buf = vec![0.0_f32; seq_len * attn_dim];
         let mut v_buf = vec![0.0_f32; seq_len * attn_dim];
         let mut attn_out_buf = vec![0.0_f32; seq_len * attn_dim];
-        let mut norm_tok = vec![0.0_f32; hidden_dim];
 
-        let attn_norm =
-            if matches!(self.architecture, "modernbert" | "modernbert-reranker") && layer == 0 {
-                resolve_optional_norm(weights, &attn_norm_candidates(layer), hidden_dim)?
-            } else {
-                Some(resolve_required_norm(
-                    weights,
-                    &attn_norm_candidates(layer),
-                    &format!("blk.{layer}.attn_norm.weight"),
-                    hidden_dim,
-                )?)
-            };
+        let attn_norm = if self.use_prenorm
+            && matches!(self.architecture, "modernbert" | "modernbert-reranker")
+            && layer == 0
+        {
+            resolve_optional_norm(weights, &attn_norm_candidates(layer), hidden_dim)?
+        } else {
+            Some(resolve_required_norm(
+                weights,
+                &attn_norm_candidates(layer),
+                &format!("blk.{layer}.attn_norm.weight"),
+                hidden_dim,
+            )?)
+        };
         let qkv_weights = resolve_layer_qkv_weights(weights, layer, attn_dim)?;
 
-        for pos in 0..seq_len {
-            let tok_in = &seq_hidden[pos * hidden_dim..(pos + 1) * hidden_dim];
-            if let Some((attn_norm_w, attn_norm_b)) = &attn_norm {
-                layernorm_compat(
-                    &mut norm_tok,
-                    tok_in,
-                    attn_norm_w,
-                    attn_norm_b.as_deref(),
-                    self.norm_eps,
-                )?;
-            } else {
-                norm_tok.copy_from_slice(tok_in);
-            }
-
-            let dst = pos * attn_dim..(pos + 1) * attn_dim;
-            project_qkv_token(
-                &qkv_weights,
-                &norm_tok,
-                &mut q_buf[dst.clone()],
-                &mut k_buf[dst.clone()],
-                &mut v_buf[dst.clone()],
+        let norm_buf = if self.use_prenorm
+            && let Some((attn_norm_w, attn_norm_b)) = &attn_norm
+        {
+            let mut normed = vec![0.0_f32; seq_len * hidden_dim];
+            layernorm_seq_compat(
+                &mut normed,
+                seq_hidden,
+                seq_len,
+                hidden_dim,
+                attn_norm_w,
+                attn_norm_b.as_deref(),
+                self.norm_eps,
             )?;
+            Some(normed)
+        } else {
+            None
+        };
+        let proj_in = norm_buf.as_deref().unwrap_or(seq_hidden);
 
-            if self.use_rope {
-                let theta = self.layer_rope_theta(layer);
-                apply_rope_compat(&mut q_buf[dst.clone()], self.head_dim, pos, seq_len, theta)?;
-                apply_rope_compat(&mut k_buf[dst], self.head_dim, pos, seq_len, theta)?;
-            }
+        project_qkv_sequence(
+            &qkv_weights,
+            proj_in,
+            seq_len,
+            &mut q_buf,
+            &mut k_buf,
+            &mut v_buf,
+        )?;
+
+        if self.use_rope {
+            let theta = self.layer_rope_theta(layer);
+            apply_rope_seq_compat(&mut q_buf, seq_len, attn_dim, self.head_dim, theta)?;
+            apply_rope_seq_compat(&mut k_buf, seq_len, attn_dim, self.head_dim, theta)?;
         }
 
         #[expect(
@@ -463,16 +494,30 @@ impl ModernBertRecipe {
             &format!("blk.{layer}.attn_output.weight"),
         )?;
         let out_b = resolve_optional_bias(weights, out_w.name(), &[], hidden_dim)?;
-        let mut attn_proj = vec![0.0_f32; hidden_dim];
-        for pos in 0..seq_len {
-            let attn_tok = &attn_out_buf[pos * attn_dim..(pos + 1) * attn_dim];
-            matvec_any(&mut attn_proj, &out_w, attn_tok)?;
-            add_optional_bias(&mut attn_proj, out_b.as_deref(), out_w.name())?;
+        let mut attn_proj_buf = vec![0.0_f32; seq_len * hidden_dim];
+        matmul_any(&mut attn_proj_buf, &out_w, &attn_out_buf, seq_len)?;
+        add_bias_seq_inplace(
+            &mut attn_proj_buf,
+            out_b.as_deref(),
+            seq_len,
+            hidden_dim,
+            out_w.name(),
+        )?;
 
-            let tok_slice = &mut seq_hidden[pos * hidden_dim..(pos + 1) * hidden_dim];
-            for (dst, &delta) in tok_slice.iter_mut().zip(attn_proj.iter()) {
-                *dst += delta;
-            }
+        for (dst, &delta) in seq_hidden.iter_mut().zip(attn_proj_buf.iter()) {
+            *dst += delta;
+        }
+        if !self.use_prenorm
+            && let Some((attn_norm_w, attn_norm_b)) = &attn_norm
+        {
+            layernorm_seq_inplace(
+                seq_hidden,
+                seq_len,
+                hidden_dim,
+                attn_norm_w,
+                attn_norm_b.as_deref(),
+                self.norm_eps,
+            )?;
         }
         Ok(())
     }
@@ -499,33 +544,44 @@ impl ModernBertRecipe {
             self.ffn_dim,
         )?;
 
-        let mut norm_tok = vec![0.0_f32; hidden_dim];
-        let mut ffn_act = vec![0.0_f32; self.ffn_dim];
-        let mut ffn_down = vec![0.0_f32; hidden_dim];
-        let mut ffn_scratch = FfnScratch::new(self.ffn_dim);
-
-        for pos in 0..seq_len {
-            let tok_slice = &mut seq_hidden[pos * hidden_dim..(pos + 1) * hidden_dim];
-            layernorm_compat(
-                &mut norm_tok,
-                tok_slice,
+        let norm_buf = if self.use_prenorm {
+            let mut normed = vec![0.0_f32; seq_len * hidden_dim];
+            layernorm_seq_compat(
+                &mut normed,
+                seq_hidden,
+                seq_len,
+                hidden_dim,
                 &ffn_norm_w,
                 ffn_norm_b.as_deref(),
                 self.norm_eps,
             )?;
+            Some(normed)
+        } else {
+            None
+        };
+        let ffn_in = norm_buf.as_deref().unwrap_or(seq_hidden);
 
-            eval_layer_ffn(
-                &ffn_weights,
-                &norm_tok,
-                self.ffn_activation,
-                &mut ffn_scratch,
-                &mut ffn_act,
-                &mut ffn_down,
+        let mut ffn_down_buf = vec![0.0_f32; seq_len * hidden_dim];
+        eval_layer_ffn_sequence(
+            &ffn_weights,
+            ffn_in,
+            seq_len,
+            self.ffn_activation,
+            &mut ffn_down_buf,
+        )?;
+
+        for (dst, &delta) in seq_hidden.iter_mut().zip(ffn_down_buf.iter()) {
+            *dst += delta;
+        }
+        if !self.use_prenorm {
+            layernorm_seq_inplace(
+                seq_hidden,
+                seq_len,
+                hidden_dim,
+                &ffn_norm_w,
+                ffn_norm_b.as_deref(),
+                self.norm_eps,
             )?;
-
-            for (dst, &delta) in tok_slice.iter_mut().zip(ffn_down.iter()) {
-                *dst += delta;
-            }
         }
         Ok(())
     }
@@ -594,33 +650,57 @@ fn resolve_layer_qkv_weights(
     })))
 }
 
-fn project_qkv_token(
+fn project_qkv_sequence(
     qkv_weights: &LayerQkvWeights<'_>,
-    norm_tok: &[f32],
+    norm_seq: &[f32],
+    seq_len: usize,
     q_out: &mut [f32],
     k_out: &mut [f32],
     v_out: &mut [f32],
 ) -> Result<(), K3Error> {
     match qkv_weights {
         LayerQkvWeights::Separate(sep) => {
-            matvec_any(q_out, &sep.q, norm_tok)?;
-            add_optional_bias(q_out, sep.q_bias.as_deref(), sep.q.name())?;
-            matvec_any(k_out, &sep.k, norm_tok)?;
-            add_optional_bias(k_out, sep.k_bias.as_deref(), sep.k.name())?;
-            matvec_any(v_out, &sep.v, norm_tok)?;
-            add_optional_bias(v_out, sep.v_bias.as_deref(), sep.v.name())?;
+            let attn_dim = q_out.len() / seq_len;
+            matmul_any(q_out, &sep.q, norm_seq, seq_len)?;
+            add_bias_seq_inplace(
+                q_out,
+                sep.q_bias.as_deref(),
+                seq_len,
+                attn_dim,
+                sep.q.name(),
+            )?;
+            matmul_any(k_out, &sep.k, norm_seq, seq_len)?;
+            add_bias_seq_inplace(
+                k_out,
+                sep.k_bias.as_deref(),
+                seq_len,
+                attn_dim,
+                sep.k.name(),
+            )?;
+            matmul_any(v_out, &sep.v, norm_seq, seq_len)?;
+            add_bias_seq_inplace(
+                v_out,
+                sep.v_bias.as_deref(),
+                seq_len,
+                attn_dim,
+                sep.v.name(),
+            )?;
         }
         LayerQkvWeights::Fused {
             qkv,
             qkv_bias,
             attn_dim,
         } => {
-            let mut fused = vec![0.0_f32; attn_dim * 3];
-            matvec_any(&mut fused, qkv, norm_tok)?;
-            add_optional_bias(&mut fused, qkv_bias.as_deref(), qkv.name())?;
-            q_out.copy_from_slice(&fused[..*attn_dim]);
-            k_out.copy_from_slice(&fused[*attn_dim..2 * *attn_dim]);
-            v_out.copy_from_slice(&fused[2 * *attn_dim..]);
+            let stride = attn_dim * 3;
+            let mut fused = vec![0.0_f32; seq_len * stride];
+            matmul_any(&mut fused, qkv, norm_seq, seq_len)?;
+            add_bias_seq_inplace(&mut fused, qkv_bias.as_deref(), seq_len, stride, qkv.name())?;
+            for (pos, chunk) in fused.chunks_exact(stride).enumerate() {
+                let dst = pos * *attn_dim..(pos + 1) * *attn_dim;
+                q_out[dst.clone()].copy_from_slice(&chunk[..*attn_dim]);
+                k_out[dst.clone()].copy_from_slice(&chunk[*attn_dim..2 * *attn_dim]);
+                v_out[dst].copy_from_slice(&chunk[2 * *attn_dim..]);
+            }
         }
     }
     Ok(())
@@ -634,22 +714,6 @@ struct LayerFfnWeights<'w> {
     down_bias: Option<Vec<f32>>,
     fused_gate_up: bool,
     ffn_dim: usize,
-}
-
-struct FfnScratch {
-    up: Vec<f32>,
-    gate: Vec<f32>,
-    fused: Vec<f32>,
-}
-
-impl FfnScratch {
-    fn new(ffn_dim: usize) -> Self {
-        Self {
-            up: vec![0.0_f32; ffn_dim],
-            gate: vec![0.0_f32; ffn_dim],
-            fused: vec![0.0_f32; ffn_dim * 2],
-        }
-    }
 }
 
 fn resolve_layer_ffn_weights<'w>(
@@ -697,7 +761,8 @@ fn resolve_layer_ffn_weights<'w>(
         let gate_bias = resolve_optional_bias(weights, gate_view.name(), &[], ffn_dim)?;
         Some((gate_view, gate_bias))
     } else if matches!(activation, EncoderFfnActivation::SwiGlu)
-        || (matches!(activation, EncoderFfnActivation::GeGlu) && architecture != "modernbert")
+        || (matches!(activation, EncoderFfnActivation::GeGlu)
+            && !matches!(architecture, "modernbert" | "modernbert-reranker"))
     {
         let missing = resolve_required_tensor(
             weights,
@@ -721,45 +786,85 @@ fn resolve_layer_ffn_weights<'w>(
     })
 }
 
-fn eval_layer_ffn(
+fn eval_layer_ffn_sequence(
     ffn: &LayerFfnWeights<'_>,
-    norm_tok: &[f32],
+    norm_seq: &[f32],
+    seq_len: usize,
     activation: EncoderFfnActivation,
-    scratch: &mut FfnScratch,
-    act_out: &mut [f32],
     down_out: &mut [f32],
 ) -> Result<(), K3Error> {
+    let ffn_dim = ffn.ffn_dim;
+    let mut act_buf = vec![0.0_f32; seq_len * ffn_dim];
     if ffn.fused_gate_up {
-        matvec_any(&mut scratch.fused, &ffn.up, norm_tok)?;
-        add_optional_bias(&mut scratch.fused, ffn.up_bias.as_deref(), ffn.up.name())?;
-        let (first, second) = scratch.fused.split_at(ffn.ffn_dim);
-        match activation {
-            EncoderFfnActivation::SwiGlu => swiglu_compat(act_out, first, second)?,
-            EncoderFfnActivation::GeGlu | EncoderFfnActivation::Gelu => {
-                geglu_compat(act_out, first, second)?;
+        let stride = ffn_dim * 2;
+        let mut fused = vec![0.0_f32; seq_len * stride];
+        matmul_any(&mut fused, &ffn.up, norm_seq, seq_len)?;
+        add_bias_seq_inplace(
+            &mut fused,
+            ffn.up_bias.as_deref(),
+            seq_len,
+            stride,
+            ffn.up.name(),
+        )?;
+        for (act_row, fused_row) in act_buf
+            .chunks_exact_mut(ffn_dim)
+            .zip(fused.chunks_exact(stride))
+        {
+            let (first, second) = fused_row.split_at(ffn_dim);
+            match activation {
+                EncoderFfnActivation::SwiGlu => swiglu_compat(act_row, first, second)?,
+                EncoderFfnActivation::GeGlu | EncoderFfnActivation::Gelu => {
+                    geglu_compat(act_row, first, second)?;
+                }
             }
         }
     } else if let Some((gate_view, gate_bias)) = &ffn.gate {
-        matvec_any(&mut scratch.gate, gate_view, norm_tok)?;
-        add_optional_bias(&mut scratch.gate, gate_bias.as_deref(), gate_view.name())?;
-        matvec_any(&mut scratch.up, &ffn.up, norm_tok)?;
-        add_optional_bias(&mut scratch.up, ffn.up_bias.as_deref(), ffn.up.name())?;
+        let mut gate_buf = vec![0.0_f32; seq_len * ffn_dim];
+        let mut up_buf = vec![0.0_f32; seq_len * ffn_dim];
+        matmul_any(&mut gate_buf, gate_view, norm_seq, seq_len)?;
+        add_bias_seq_inplace(
+            &mut gate_buf,
+            gate_bias.as_deref(),
+            seq_len,
+            ffn_dim,
+            gate_view.name(),
+        )?;
+        matmul_any(&mut up_buf, &ffn.up, norm_seq, seq_len)?;
+        add_bias_seq_inplace(
+            &mut up_buf,
+            ffn.up_bias.as_deref(),
+            seq_len,
+            ffn_dim,
+            ffn.up.name(),
+        )?;
         match activation {
-            EncoderFfnActivation::SwiGlu => {
-                swiglu_compat(act_out, &scratch.gate, &scratch.up)?;
-            }
+            EncoderFfnActivation::SwiGlu => swiglu_compat(&mut act_buf, &gate_buf, &up_buf)?,
             EncoderFfnActivation::GeGlu | EncoderFfnActivation::Gelu => {
-                geglu_compat(act_out, &scratch.gate, &scratch.up)?;
+                geglu_compat(&mut act_buf, &gate_buf, &up_buf)?;
             }
         }
     } else {
-        matvec_any(&mut scratch.up, &ffn.up, norm_tok)?;
-        add_optional_bias(&mut scratch.up, ffn.up_bias.as_deref(), ffn.up.name())?;
-        gelu_compat(act_out, &scratch.up)?;
+        let mut up_buf = vec![0.0_f32; seq_len * ffn_dim];
+        matmul_any(&mut up_buf, &ffn.up, norm_seq, seq_len)?;
+        add_bias_seq_inplace(
+            &mut up_buf,
+            ffn.up_bias.as_deref(),
+            seq_len,
+            ffn_dim,
+            ffn.up.name(),
+        )?;
+        gelu_compat(&mut act_buf, &up_buf)?;
     }
 
-    matvec_any(down_out, &ffn.down, act_out)?;
-    add_optional_bias(down_out, ffn.down_bias.as_deref(), ffn.down.name())?;
+    let down_dim = down_out.len() / seq_len;
+    matmul_any(down_out, &ffn.down, &act_buf, seq_len)?;
+    add_bias_seq_inplace(
+        down_out,
+        ffn.down_bias.as_deref(),
+        seq_len,
+        down_dim,
+        ffn.down.name(),
+    )?;
     Ok(())
 }
 
@@ -901,7 +1006,13 @@ impl ArchRecipe for ModernBertRecipe {
             self.mean_pool,
         );
 
-        let class_logits = project_classifier_logits_strict(weights, &pooled, Some(out_labels))?;
+        let class_logits = project_classifier_logits_with_options(
+            weights,
+            &pooled,
+            Some(out_labels),
+            matches!(self.architecture, "deberta-v3"),
+            self.norm_eps,
+        )?;
         let out_logits = ctx.logits_mut();
         out_logits.fill(0.0);
         out_logits[..out_labels].copy_from_slice(&class_logits);
@@ -1195,8 +1306,8 @@ mod tests {
 
         assert!(!recipe.requires_kv_cache());
         assert_eq!(recipe.layer_window(0), None);
-        assert_eq!(recipe.layer_window(1), Some(128));
-        assert_eq!(recipe.layer_window(2), Some(128));
+        assert_eq!(recipe.layer_window(1), Some(64));
+        assert_eq!(recipe.layer_window(2), Some(64));
 
         let prompt_a = [1_u32, 4, 7, 11];
         let prompt_b = [2_u32, 9, 13, 21];

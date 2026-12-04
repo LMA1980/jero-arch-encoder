@@ -478,3 +478,262 @@ fn integration_rerank_two_logit_softmax_parity() {
     assert_eq!(cls_recipe.architecture_id(), "bge");
     assert_eq!(reranker.architecture_id(), "cross-encoder");
 }
+
+fn build_roberta_head_safetensors() -> Vec<u8> {
+    let (h, f, v) = (4_usize, 8_usize, 16_usize);
+    let ones = norm_ones_f16_bytes(h);
+    let zeros = vec![0_u8; h * 4];
+    let eye4: Vec<u8> = (0..16)
+        .flat_map(|i| (if i / 4 == i % 4 { 1.0_f32 } else { 0.0 }).to_le_bytes())
+        .collect();
+    let bad_pooler: Vec<u8> = vec![99.0_f32; 16]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let out_w: Vec<u8> = [1.0_f32, 0.5, -0.25, 0.75]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let specs: [(&str, usize, usize, usize); 7] = [
+        ("roberta.embeddings.word_embeddings.weight", v, h, 1),
+        (
+            "roberta.encoder.layer.0.attention.self.query.weight",
+            h,
+            h,
+            2,
+        ),
+        ("roberta.encoder.layer.0.attention.self.key.weight", h, h, 3),
+        (
+            "roberta.encoder.layer.0.attention.self.value.weight",
+            h,
+            h,
+            4,
+        ),
+        (
+            "roberta.encoder.layer.0.attention.output.dense.weight",
+            h,
+            h,
+            5,
+        ),
+        ("roberta.encoder.layer.0.intermediate.dense.weight", f, h, 6),
+        ("roberta.encoder.layer.0.output.dense.weight", h, f, 7),
+    ];
+    let bufs: Vec<_> = specs
+        .iter()
+        .map(|&(name, r, c, seed)| {
+            (
+                name,
+                QuantType::F32,
+                vec![r, c],
+                deterministic_f32_bytes_vec(r * c, seed),
+            )
+        })
+        .collect();
+    let mut tensors: Vec<(&str, QuantType, &[usize], &[u8])> = bufs
+        .iter()
+        .map(|(n, q, s, b)| (*n, *q, s.as_slice(), b.as_slice()))
+        .collect();
+    let (dim_vec, dim_sq, dim_cls) = ([h], [h, h], [1, h]);
+    tensors.extend([
+        (
+            "roberta.encoder.layer.0.attention.output.LayerNorm.weight",
+            QuantType::F16,
+            dim_vec.as_slice(),
+            ones.as_slice(),
+        ),
+        (
+            "roberta.encoder.layer.0.output.LayerNorm.weight",
+            QuantType::F16,
+            dim_vec.as_slice(),
+            ones.as_slice(),
+        ),
+        (
+            "roberta.pooler.dense.weight",
+            QuantType::F32,
+            dim_sq.as_slice(),
+            bad_pooler.as_slice(),
+        ),
+        (
+            "classifier.dense.weight",
+            QuantType::F32,
+            dim_sq.as_slice(),
+            eye4.as_slice(),
+        ),
+        (
+            "classifier.dense.bias",
+            QuantType::F32,
+            dim_vec.as_slice(),
+            zeros.as_slice(),
+        ),
+        (
+            "classifier.out_proj.weight",
+            QuantType::F32,
+            dim_cls.as_slice(),
+            out_w.as_slice(),
+        ),
+    ]);
+    let meta = [
+        ("model_type", "xlm-roberta"),
+        ("hidden_size", "4"),
+        ("num_hidden_layers", "1"),
+        ("num_attention_heads", "2"),
+        ("intermediate_size", "8"),
+    ];
+    create_synthetic_safetensors(&meta, &tensors)
+}
+
+#[test]
+fn integration_wave2_post_norm_vs_modernbert_head_and_roberta_head() {
+    let st_roberta_bytes = build_roberta_head_safetensors();
+    let st_roberta = SafeTensorsFile::parse(&st_roberta_bytes).expect("parse roberta st");
+    let mut bge_rerank = CrossEncoderRerankRecipe::from_safetensors("bge-reranker", &st_roberta)
+        .expect("bge-reranker recipe");
+    // Ensure vocab >= 3 auto-resolved <s>=0, </s>=2 for RoBERTa
+    assert_eq!(bge_rerank.cls_token_id, Some(0));
+    assert_eq!(bge_rerank.sep_token_id, Some(2));
+    assert!(!bge_rerank.encoder.use_prenorm);
+    bge_rerank.encoder.head_dim = 2;
+    let score = bge_rerank
+        .rerank_pair(&[4, 5], &[6, 7], 16, &st_roberta)
+        .expect("bge-reranker with RobertaClassificationHead succeeds");
+    assert!(score.is_finite() && (0.0..=1.0).contains(&score));
+
+    // 2) Verify BERT metadata auto-resolution [CLS]=101, [SEP]=102 and GGUF explicit token override.
+    let bert_st_bytes = create_synthetic_safetensors(
+        &[("model_type", "bert")],
+        &[(
+            "bert.embeddings.word_embeddings.weight",
+            QuantType::F16,
+            &[128, 4],
+            &vec![0_u8; 128 * 4 * 2],
+        )],
+    );
+    let bert_st = SafeTensorsFile::parse(&bert_st_bytes).expect("parse bert st");
+    let bert_rerank =
+        CrossEncoderRerankRecipe::from_safetensors("cross-encoder", &bert_st).expect("bert rerank");
+    assert_eq!(bert_rerank.cls_token_id, Some(101));
+    assert_eq!(bert_rerank.sep_token_id, Some(102));
+
+    let modernbert_def = ModernBertRecipe::new_modernbert();
+    assert_eq!(modernbert_def.local_window, Some(64));
+    assert!(modernbert_def.use_prenorm);
+    assert!(!ModernBertRecipe::new_bert().use_prenorm);
+    assert!(!ModernBertRecipe::new_nomic_bert().use_prenorm);
+    assert!(!ModernBertRecipe::new_bge().use_prenorm);
+    assert!(!ModernBertRecipe::new_jina_bert().use_prenorm);
+}
+
+fn build_f16_modernbert_safetensors(
+    hidden_dim: usize,
+    ffn_dim: usize,
+    vocab_size: usize,
+) -> Vec<u8> {
+    let ones_h = norm_ones_f16_bytes(hidden_dim);
+    let w_embd = deterministic_f16_bytes(vocab_size * hidden_dim, 1);
+    let mut owned: Vec<(String, QuantType, Vec<usize>, Vec<u8>)> = vec![
+        (
+            "model.embeddings.tok_embeddings.weight".to_owned(),
+            QuantType::F16,
+            vec![vocab_size, hidden_dim],
+            w_embd,
+        ),
+        (
+            "model.embeddings.norm.weight".to_owned(),
+            QuantType::F16,
+            vec![hidden_dim],
+            ones_h.clone(),
+        ),
+        (
+            "model.final_norm.weight".to_owned(),
+            QuantType::F16,
+            vec![hidden_dim],
+            ones_h.clone(),
+        ),
+        (
+            "head.dense.weight".to_owned(),
+            QuantType::F16,
+            vec![hidden_dim, hidden_dim],
+            deterministic_f16_bytes(hidden_dim * hidden_dim, 19),
+        ),
+        (
+            "head.norm.weight".to_owned(),
+            QuantType::F16,
+            vec![hidden_dim],
+            ones_h.clone(),
+        ),
+        (
+            "classifier.weight".to_owned(),
+            QuantType::F16,
+            vec![2, hidden_dim],
+            deterministic_f16_bytes(2 * hidden_dim, 23),
+        ),
+    ];
+    for l in 0..2 {
+        if l > 0 {
+            owned.push((
+                format!("model.layers.{l}.attn_norm.weight"),
+                QuantType::F16,
+                vec![hidden_dim],
+                ones_h.clone(),
+            ));
+        }
+        owned.push((
+            format!("model.layers.{l}.attn.Wqkv.weight"),
+            QuantType::F16,
+            vec![hidden_dim * 3, hidden_dim],
+            deterministic_f16_bytes(hidden_dim * 3 * hidden_dim, 10 + l),
+        ));
+        owned.push((
+            format!("model.layers.{l}.attn.Wo.weight"),
+            QuantType::F16,
+            vec![hidden_dim, hidden_dim],
+            deterministic_f16_bytes(hidden_dim * hidden_dim, 20 + l),
+        ));
+        owned.push((
+            format!("model.layers.{l}.mlp_norm.weight"),
+            QuantType::F16,
+            vec![hidden_dim],
+            ones_h.clone(),
+        ));
+        owned.push((
+            format!("model.layers.{l}.mlp.Wi.weight"),
+            QuantType::F16,
+            vec![ffn_dim * 2, hidden_dim],
+            deterministic_f16_bytes(ffn_dim * 2 * hidden_dim, 30 + l),
+        ));
+        owned.push((
+            format!("model.layers.{l}.mlp.Wo.weight"),
+            QuantType::F16,
+            vec![hidden_dim, ffn_dim],
+            deterministic_f16_bytes(hidden_dim * ffn_dim, 40 + l),
+        ));
+    }
+    let borrowed: Vec<(&str, QuantType, &[usize], &[u8])> = owned
+        .iter()
+        .map(|(n, q, s, b)| (n.as_str(), *q, s.as_slice(), b.as_slice()))
+        .collect();
+    create_synthetic_safetensors(&[], &borrowed)
+}
+
+#[test]
+fn integration_wave2_batched_f16_q8_modernbert_parity() {
+    let mut recipe = ModernBertRecipe::new_modernbert();
+    recipe.num_layers = 2;
+    recipe.hidden_dim = 32;
+    recipe.ffn_dim = 64;
+    recipe.n_heads = 4;
+    recipe.head_dim = 8;
+    recipe.num_labels = 2;
+
+    let st_bytes = build_f16_modernbert_safetensors(32, 64, 64);
+    let st = SafeTensorsFile::parse(&st_bytes).expect("parse batched modernbert f16");
+
+    let tokens = [1_u32, 3, 5, 7, 11, 13, 17, 19];
+    let mut logits = [0.0_f32; 2];
+    let mut ctx = ExecutionContext::new(&tokens, 32, &mut logits, &mut []).expect("ctx");
+    recipe
+        .forward_classify(&mut ctx, &st)
+        .expect("batched F16 ModernBERT forward with head.dense + head.norm succeeds");
+    assert!(logits.iter().all(|v| v.is_finite()));
+    assert!((logits[0] - logits[1]).abs() > 1e-6);
+}
