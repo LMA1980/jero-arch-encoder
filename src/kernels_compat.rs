@@ -10,8 +10,8 @@ use jero_core::{K3Error, QuantType, TensorView};
 use jero_kernels_rvv::{
     BaselineKernel, RopeType, VectorKernel, apply_rope_inplace_with_layout,
     bidirectional_attention_f32, compute_deberta_rel_pos_bucket,
-    deberta_disentangled_attention_f32, dequantize_token_row, dot_product_f32_scalar, geglu_f32,
-    gelu_f32, layernorm_f32, pool_and_l2_normalize_f32, pool_sequence_f32,
+    deberta_disentangled_attention_f32, dequantize_token_row, geglu_f32, gelu_f32, layernorm_f32,
+    matmul_f32_rows_parallel, matmul_quant_parallel, pool_and_l2_normalize_f32, pool_sequence_f32,
     rerank_sigmoid_scores_f32, swiglu_f32, vec_dot_bf16, vec_dot_f16, vec_dot_i2_s, vec_dot_iq4_nl,
     vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1, vec_dot_q5_0, vec_dot_q5_1,
     vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
@@ -73,12 +73,13 @@ fn bf16_to_f32_finite(bits: u16) -> f32 {
     decode_bf16_bits(bits).unwrap_or(0.0)
 }
 
-/// Computes scalar dot product over two equal-length slices.
+/// Computes vector dot product over two equal-length slices (RVV-accelerated when `with-kernels`
+/// is enabled).
 #[must_use]
 pub(crate) fn dot_product_f32_compat(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(feature = "with-kernels")]
     {
-        dot_product_f32_scalar(a, b)
+        BaselineKernel::new().dot_product_f32(a, b)
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -253,6 +254,360 @@ pub(crate) fn matvec_any(
     {
         matvec_portable(out, weights, input, rows, cols)
     }
+}
+
+fn decode_f32_weights_checked(
+    weights: &TensorView<'_>,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>, K3Error> {
+    let raw = weights.as_bytes();
+    let total = rows
+        .checked_mul(cols)
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: weights.name().to_owned(),
+            offset: weights.offset(),
+            byte_len: weights.byte_len(),
+            buffer_len: raw.len(),
+            reason: "F32 matrix element count overflowed usize".to_owned(),
+        })?;
+    let required_bytes =
+        total
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: weights.name().to_owned(),
+                offset: weights.offset(),
+                byte_len: weights.byte_len(),
+                buffer_len: raw.len(),
+                reason: "F32 matrix byte size overflowed usize".to_owned(),
+            })?;
+    if raw.len() < required_bytes {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: weights.name().to_owned(),
+            offset: weights.offset(),
+            byte_len: weights.byte_len(),
+            buffer_len: raw.len(),
+            reason: format!(
+                "F32 buffer length {} < required {required_bytes}",
+                raw.len()
+            ),
+        });
+    }
+
+    let mut out = Vec::with_capacity(total);
+    for (idx, chunk) in raw[..required_bytes].chunks_exact(4).enumerate() {
+        let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !val.is_finite() {
+            let r = idx / cols;
+            let c = idx % cols;
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: weights.name().to_owned(),
+                offset: weights.offset() + idx * 4,
+                byte_len: 4,
+                buffer_len: raw.len(),
+                reason: format!("non-finite F32 weight value {val} at row {r}, col {c}"),
+            });
+        }
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn matmul_f32_checked(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    seq_len: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<(), K3Error> {
+    let decoded = decode_f32_weights_checked(weights, rows, cols)?;
+    #[cfg(feature = "with-kernels")]
+    {
+        matmul_f32_rows_parallel(out, &decoded, inputs, seq_len, rows, cols)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        #[cfg(not(miri))]
+        if seq_len > 1 && rows.saturating_mul(cols) >= 1024 {
+            use rayon::prelude::*;
+            out.par_chunks_mut(rows)
+                .zip(inputs.par_chunks(cols))
+                .for_each(|(dst_row, src_row)| {
+                    for (r, dst) in dst_row.iter_mut().enumerate() {
+                        let w_row = &decoded[r * cols..(r + 1) * cols];
+                        *dst = dot_product_f32_compat(w_row, src_row);
+                    }
+                });
+            return Ok(());
+        }
+        for pos in 0..seq_len {
+            let dst_row = &mut out[pos * rows..(pos + 1) * rows];
+            let src_row = &inputs[pos * cols..(pos + 1) * cols];
+            for (r, dst) in dst_row.iter_mut().enumerate() {
+                let w_row = &decoded[r * cols..(r + 1) * cols];
+                *dst = dot_product_f32_compat(w_row, src_row);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Dispatches batched sequence matrix multiplication `out[m, rows] = inputs[m, cols] * weights[rows, cols]^T`
+/// across all encoder-supported quantization formats, eliminating per-token weight rescans.
+pub(crate) fn matmul_any(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    seq_len: usize,
+) -> Result<(), K3Error> {
+    if seq_len == 0
+        || out.is_empty()
+        || inputs.is_empty()
+        || out.len() % seq_len != 0
+        || inputs.len() % seq_len != 0
+    {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: weights.name().to_owned(),
+            offset: weights.offset(),
+            byte_len: weights.byte_len(),
+            buffer_len: weights.as_bytes().len(),
+            reason: format!(
+                "invalid batched matmul shapes: seq_len={seq_len}, out={}, in={}",
+                out.len(),
+                inputs.len()
+            ),
+        });
+    }
+    if seq_len == 1 {
+        return matvec_any(out, weights, inputs);
+    }
+    let rows = out.len() / seq_len;
+    let cols = inputs.len() / seq_len;
+    let _ = validate_matvec_geometry(&out[..rows], weights, &inputs[..cols])?;
+    for (idx, &val) in inputs[cols..].iter().enumerate() {
+        if !val.is_finite() {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: weights.name().to_owned(),
+                offset: weights.offset(),
+                byte_len: weights.byte_len(),
+                buffer_len: weights.as_bytes().len(),
+                reason: format!(
+                    "non-finite batched matmul input value {val} at index {}",
+                    cols + idx
+                ),
+            });
+        }
+    }
+
+    if weights.quant() == QuantType::F32 {
+        return matmul_f32_checked(out, weights, inputs, seq_len, rows, cols);
+    }
+
+    #[cfg(feature = "with-kernels")]
+    {
+        match weights.quant() {
+            QuantType::F16
+            | QuantType::BF16
+            | QuantType::Q4_0
+            | QuantType::Q4_1
+            | QuantType::Q5_0
+            | QuantType::Q5_1
+            | QuantType::Q8_0
+            | QuantType::Q2_K
+            | QuantType::Q3_K
+            | QuantType::Q4_K_M
+            | QuantType::Q5_K
+            | QuantType::Q6_K
+            | QuantType::IQ4_NL
+            | QuantType::I2_S => matmul_quant_parallel(out, weights, inputs, seq_len),
+            other => Err(K3Error::unsupported_tensor_quant(
+                "encoder",
+                weights.name(),
+                other,
+            )),
+        }
+    }
+
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        #[cfg(not(miri))]
+        if seq_len > 1 && rows.saturating_mul(cols) >= 1024 {
+            use rayon::prelude::*;
+            return out
+                .par_chunks_mut(rows)
+                .zip(inputs.par_chunks(cols))
+                .try_for_each(|(dst_row, src_row)| {
+                    matvec_portable(dst_row, weights, src_row, rows, cols)
+                });
+        }
+        for pos in 0..seq_len {
+            matvec_portable(
+                &mut out[pos * rows..(pos + 1) * rows],
+                weights,
+                &inputs[pos * cols..(pos + 1) * cols],
+                rows,
+                cols,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Adds an optional bias vector to every row of `data` (`[seq_len, dim]`).
+pub(crate) fn add_bias_seq_inplace(
+    data: &mut [f32],
+    bias: Option<&[f32]>,
+    seq_len: usize,
+    dim: usize,
+    tensor_name: &str,
+) -> Result<(), K3Error> {
+    let Some(b) = bias else {
+        return Ok(());
+    };
+    if b.len() != dim || data.len() != seq_len.saturating_mul(dim) {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: 0,
+            byte_len: size_of_val(b),
+            buffer_len: size_of_val(data),
+            reason: format!(
+                "batched bias length {} incompatible with [{seq_len}, {dim}]",
+                b.len()
+            ),
+        });
+    }
+    #[cfg(not(miri))]
+    if seq_len >= 8 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        data.par_chunks_exact_mut(dim).for_each(|row| {
+            for (dst, &bv) in row.iter_mut().zip(b.iter()) {
+                *dst += bv;
+            }
+        });
+        return Ok(());
+    }
+    for row in data.chunks_exact_mut(dim) {
+        for (dst, &bv) in row.iter_mut().zip(b.iter()) {
+            *dst += bv;
+        }
+    }
+    Ok(())
+}
+
+/// Applies `LayerNorm` across all `seq_len` rows `[seq_len, hidden_dim]` -> `out`.
+pub(crate) fn layernorm_seq_compat(
+    out: &mut [f32],
+    input: &[f32],
+    seq_len: usize,
+    hidden_dim: usize,
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    eps: f32,
+) -> Result<(), K3Error> {
+    let expected = seq_len.saturating_mul(hidden_dim);
+    if seq_len == 0 || out.len() != expected || input.len() != expected {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "layernorm_seq".to_owned(),
+            offset: 0,
+            byte_len: size_of_val(out),
+            buffer_len: size_of_val(input),
+            reason: format!(
+                "invalid batched layernorm shapes: seq_len={seq_len}, hidden={hidden_dim}, out={}, in={}",
+                out.len(),
+                input.len()
+            ),
+        });
+    }
+    #[cfg(not(miri))]
+    if seq_len >= 8 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        return out
+            .par_chunks_exact_mut(hidden_dim)
+            .zip(input.par_chunks_exact(hidden_dim))
+            .try_for_each(|(dst, src)| layernorm_compat(dst, src, weight, bias, eps));
+    }
+    for (dst, src) in out
+        .chunks_exact_mut(hidden_dim)
+        .zip(input.chunks_exact(hidden_dim))
+    {
+        layernorm_compat(dst, src, weight, bias, eps)?;
+    }
+    Ok(())
+}
+
+/// Applies `LayerNorm` in-place across all `seq_len` rows `[seq_len, hidden_dim]`.
+pub(crate) fn layernorm_seq_inplace(
+    seq: &mut [f32],
+    seq_len: usize,
+    hidden_dim: usize,
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    eps: f32,
+) -> Result<(), K3Error> {
+    let expected = seq_len.saturating_mul(hidden_dim);
+    if seq_len == 0 || seq.len() != expected {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "layernorm_seq_inplace".to_owned(),
+            offset: 0,
+            byte_len: size_of_val(seq),
+            buffer_len: expected.saturating_mul(size_of::<f32>()),
+            reason: format!(
+                "invalid inplace layernorm shapes: seq_len={seq_len}, hidden={hidden_dim}"
+            ),
+        });
+    }
+    #[cfg(not(miri))]
+    if seq_len >= 8 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        return seq.par_chunks_exact_mut(hidden_dim).try_for_each_init(
+            || vec![0.0_f32; hidden_dim],
+            |tmp, row| {
+                layernorm_compat(tmp, row, weight, bias, eps)?;
+                row.copy_from_slice(tmp);
+                Ok(())
+            },
+        );
+    }
+    let mut tmp = vec![0.0_f32; hidden_dim];
+    for row in seq.chunks_exact_mut(hidden_dim) {
+        layernorm_compat(&mut tmp, row, weight, bias, eps)?;
+        row.copy_from_slice(&tmp);
+    }
+    Ok(())
+}
+
+/// Applies `NeoX` `RoPE` across all `seq_len` token rows of `[seq_len, attn_dim]`.
+pub(crate) fn apply_rope_seq_compat(
+    qk: &mut [f32],
+    seq_len: usize,
+    attn_dim: usize,
+    head_dim: usize,
+    theta_base: f32,
+) -> Result<(), K3Error> {
+    if qk.len() != seq_len.saturating_mul(attn_dim) {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "rope_seq".to_owned(),
+            offset: 0,
+            byte_len: size_of_val(qk),
+            buffer_len: seq_len
+                .saturating_mul(attn_dim)
+                .saturating_mul(size_of::<f32>()),
+            reason: "batched RoPE slice length mismatch".to_owned(),
+        });
+    }
+    #[cfg(not(miri))]
+    if seq_len >= 8 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        return qk
+            .par_chunks_exact_mut(attn_dim)
+            .enumerate()
+            .try_for_each(|(pos, row)| apply_rope_compat(row, head_dim, pos, seq_len, theta_base));
+    }
+    for (pos, row) in qk.chunks_exact_mut(attn_dim).enumerate() {
+        apply_rope_compat(row, head_dim, pos, seq_len, theta_base)?;
+    }
+    Ok(())
 }
 
 #[cfg(not(feature = "with-kernels"))]
@@ -779,6 +1134,86 @@ pub(crate) fn bidirectional_attention_compat(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "query-row attention kernel passes explicit Q/K/V, slopes, window, scale, and scratch"
+)]
+fn compute_alibi_query_row(
+    q_pos: usize,
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    window_size: Option<usize>,
+    scale: f32,
+    slopes: &[f32],
+    query_buf: &[f32],
+    key_buf: &[f32],
+    val_buf: &[f32],
+    out_row: &mut [f32],
+    scores: &mut [f32],
+) {
+    let (win_start, win_end) = match window_size {
+        Some(win) => (
+            q_pos.saturating_sub(win),
+            q_pos.saturating_add(win).min(seq_len - 1),
+        ),
+        None => (0, seq_len - 1),
+    };
+    let active_len = win_end - win_start + 1;
+
+    for (head_idx, &slope) in slopes.iter().enumerate() {
+        let q_off = (q_pos * n_heads + head_idx) * head_dim;
+        let q_head = &query_buf[q_off..q_off + head_dim];
+
+        let mut max_score = f32::NEG_INFINITY;
+        for (rel_idx, k_pos) in (win_start..=win_end).enumerate() {
+            let k_off = (k_pos * n_heads + head_idx) * head_dim;
+            let k_head = &key_buf[k_off..k_off + head_dim];
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "sequence distance fits comfortably in f32"
+            )]
+            let alibi_bias = slope * (q_pos.abs_diff(k_pos) as f32);
+            let score = dot_product_f32_compat(q_head, k_head) * scale - alibi_bias;
+            scores[rel_idx] = score;
+            if score > max_score {
+                max_score = score;
+            }
+        }
+
+        let mut weight_sum = 0.0_f32;
+        for score in &mut scores[..active_len] {
+            let weight = (*score - max_score).exp();
+            *score = weight;
+            weight_sum += weight;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "active window length fits comfortably in f32"
+        )]
+        let inv_sum = if weight_sum > 0.0 {
+            1.0 / weight_sum
+        } else {
+            1.0 / (active_len as f32)
+        };
+
+        let row_head_off = head_idx * head_dim;
+        let out_head = &mut out_row[row_head_off..row_head_off + head_dim];
+        out_head.fill(0.0);
+        for (rel_idx, k_pos) in (win_start..=win_end).enumerate() {
+            let weight = scores[rel_idx] * inv_sum;
+            if weight == 0.0 {
+                continue;
+            }
+            let v_off = (k_pos * n_heads + head_idx) * head_dim;
+            let v_head = &val_buf[v_off..v_off + head_dim];
+            for (dst, &val) in out_head.iter_mut().zip(v_head.iter()) {
+                *dst += val * weight;
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "bidirectional attention implementation requires explicit geometry and Q/K/V buffers"
 )]
 fn bidirectional_attention_with_optional_alibi(
@@ -828,65 +1263,51 @@ fn bidirectional_attention_with_optional_alibi(
     } else {
         vec![0.0_f32; n_heads]
     };
+
+    let row_stride = n_heads * head_dim;
+    #[cfg(not(miri))]
+    if seq_len >= 4 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        out.par_chunks_exact_mut(row_stride)
+            .enumerate()
+            .for_each_init(
+                || vec![0.0_f32; seq_len],
+                |scores, (i, out_row)| {
+                    compute_alibi_query_row(
+                        i,
+                        seq_len,
+                        n_heads,
+                        head_dim,
+                        window_size,
+                        scale,
+                        &slopes,
+                        q,
+                        k,
+                        v,
+                        out_row,
+                        scores,
+                    );
+                },
+            );
+        return Ok(());
+    }
+
     let mut scores = vec![0.0_f32; seq_len];
-
-    for i in 0..seq_len {
-        let (win_start, win_end) = match window_size {
-            Some(w) => (i.saturating_sub(w), i.saturating_add(w).min(seq_len - 1)),
-            None => (0, seq_len - 1),
-        };
-        let active_len = win_end - win_start + 1;
-
-        for (h, &slope) in slopes.iter().enumerate() {
-            let q_off = (i * n_heads + h) * head_dim;
-            let q_head = &q[q_off..q_off + head_dim];
-
-            let mut max_score = f32::NEG_INFINITY;
-            for (rel_idx, j) in (win_start..=win_end).enumerate() {
-                let k_off = (j * n_heads + h) * head_dim;
-                let k_head = &k[k_off..k_off + head_dim];
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "sequence distance fits comfortably in f32"
-                )]
-                let alibi_bias = slope * (i.abs_diff(j) as f32);
-                let score = dot_product_f32_compat(q_head, k_head) * scale - alibi_bias;
-                scores[rel_idx] = score;
-                if score > max_score {
-                    max_score = score;
-                }
-            }
-
-            let mut weight_sum = 0.0_f32;
-            for score in &mut scores[..active_len] {
-                let w = (*score - max_score).exp();
-                *score = w;
-                weight_sum += w;
-            }
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "active window length fits comfortably in f32"
-            )]
-            let inv_sum = if weight_sum > 0.0 {
-                1.0 / weight_sum
-            } else {
-                1.0 / (active_len as f32)
-            };
-
-            let out_head = &mut out[q_off..q_off + head_dim];
-            out_head.fill(0.0);
-            for (rel_idx, j) in (win_start..=win_end).enumerate() {
-                let weight = scores[rel_idx] * inv_sum;
-                if weight == 0.0 {
-                    continue;
-                }
-                let v_off = (j * n_heads + h) * head_dim;
-                let v_head = &v[v_off..v_off + head_dim];
-                for (dst, &val) in out_head.iter_mut().zip(v_head.iter()) {
-                    *dst += val * weight;
-                }
-            }
-        }
+    for (i, out_row) in out.chunks_exact_mut(row_stride).enumerate() {
+        compute_alibi_query_row(
+            i,
+            seq_len,
+            n_heads,
+            head_dim,
+            window_size,
+            scale,
+            &slopes,
+            q,
+            k,
+            v,
+            out_row,
+            &mut scores,
+        );
     }
     Ok(())
 }

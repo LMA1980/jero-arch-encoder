@@ -11,8 +11,8 @@ use jero_core::{
 };
 
 use crate::kernels_compat::{
-    decode_norm_weights, dequantize_embedding_row, layernorm_compat, matvec_any,
-    pool_and_l2_normalize_compat,
+    decode_norm_weights, dequantize_embedding_row, gelu_compat, layernorm_compat,
+    layernorm_seq_inplace, matvec_any, pool_and_l2_normalize_compat,
 };
 
 /// Finds a [`TensorDescriptor`] by exact tensor name.
@@ -377,15 +377,13 @@ pub(crate) fn final_norm_candidates() -> Vec<String> {
     .collect()
 }
 
-/// Candidate names for optional intermediate `[CLS]` pooler dense layers.
-fn pooler_dense_candidates() -> Vec<String> {
+/// Candidate names for optional `BERT` / `DeBERTa` intermediate `[CLS]` pooler dense layers.
+fn bert_pooler_dense_candidates() -> Vec<String> {
     [
         "pooler.dense.weight",
         "bert.pooler.dense.weight",
         "deberta.pooler.dense.weight",
-        "classifier.dense.weight",
         "cls.pooler.weight",
-        "head.dense.weight",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -466,6 +464,7 @@ pub(crate) fn embed_encoder_sequence(
     segment_ids: Option<&[u32]>,
     hidden_dim: usize,
     add_sinusoidal_pos: bool,
+    norm_eps: f32,
 ) -> Result<Vec<f32>, K3Error> {
     let embd_view =
         resolve_required_tensor(weights, &token_embedding_candidates(), "token_embd.weight")?;
@@ -553,12 +552,14 @@ pub(crate) fn embed_encoder_sequence(
         let mut norm_w = vec![0.0_f32; hidden_dim];
         decode_norm_weights(&norm_view, &mut norm_w)?;
         let norm_b = resolve_optional_bias(weights, norm_view.name(), &[], hidden_dim)?;
-        let mut normed = vec![0.0_f32; hidden_dim];
-        for pos in 0..tokens.len() {
-            let row = &mut seq_hidden[pos * hidden_dim..(pos + 1) * hidden_dim];
-            layernorm_compat(&mut normed, row, &norm_w, norm_b.as_deref(), 1e-12)?;
-            row.copy_from_slice(&normed);
-        }
+        layernorm_seq_inplace(
+            &mut seq_hidden,
+            tokens.len(),
+            hidden_dim,
+            &norm_w,
+            norm_b.as_deref(),
+            norm_eps,
+        )?;
     }
 
     Ok(seq_hidden)
@@ -596,54 +597,60 @@ pub(crate) fn apply_optional_final_norm(
     let mut norm_w = vec![0.0_f32; hidden_dim];
     decode_norm_weights(&norm_view, &mut norm_w)?;
     let norm_b = resolve_optional_bias(weights, norm_view.name(), &[], hidden_dim)?;
-    let mut tmp = vec![0.0_f32; hidden_dim];
-    for pos in 0..seq_len {
-        let row = &mut seq_hidden[pos * hidden_dim..(pos + 1) * hidden_dim];
-        layernorm_compat(&mut tmp, row, &norm_w, norm_b.as_deref(), eps)?;
-        row.copy_from_slice(&tmp);
-    }
-    Ok(())
+    layernorm_seq_inplace(
+        seq_hidden,
+        seq_len,
+        hidden_dim,
+        &norm_w,
+        norm_b.as_deref(),
+        eps,
+    )
 }
 
-/// Resolves and applies optional intermediate pooler projection + `tanh` activation (`[hidden -> hidden]`).
-pub(crate) fn apply_optional_pooler_dense(
+fn apply_dense_projection(
     weights: &dyn ModelWeights,
+    dense_view: &TensorView<'_>,
     pooled: &mut [f32],
+    use_gelu: bool,
 ) -> Result<(), K3Error> {
     let hidden_dim = pooled.len();
-    let Some(pooler_view) = resolve_optional_tensor(weights, &pooler_dense_candidates())? else {
-        return Ok(());
-    };
-    if pooler_view.num_elements() != hidden_dim.saturating_mul(hidden_dim) {
+    if dense_view.num_elements() != hidden_dim.saturating_mul(hidden_dim) {
         return Err(K3Error::TensorBoundsError {
-            tensor_name: pooler_view.name().to_owned(),
-            offset: pooler_view.offset(),
-            byte_len: pooler_view.byte_len(),
-            buffer_len: pooler_view.as_bytes().len(),
+            tensor_name: dense_view.name().to_owned(),
+            offset: dense_view.offset(),
+            byte_len: dense_view.byte_len(),
+            buffer_len: dense_view.as_bytes().len(),
             reason: format!(
                 "pooler tensor elements ({}) != {hidden_dim} * {hidden_dim}",
-                pooler_view.num_elements()
+                dense_view.num_elements()
             ),
         });
     }
     let mut out = vec![0.0_f32; hidden_dim];
-    matvec_any(&mut out, &pooler_view, pooled)?;
-    let bias = resolve_optional_bias(weights, pooler_view.name(), &[], hidden_dim)?;
-    add_optional_bias(&mut out, bias.as_deref(), pooler_view.name())?;
-    for val in &mut out {
-        *val = val.tanh();
+    matvec_any(&mut out, dense_view, pooled)?;
+    let bias = resolve_optional_bias(weights, dense_view.name(), &[], hidden_dim)?;
+    add_optional_bias(&mut out, bias.as_deref(), dense_view.name())?;
+    if use_gelu {
+        gelu_compat(pooled, &out)?;
+    } else {
+        for (dst, val) in pooled.iter_mut().zip(out) {
+            *dst = val.tanh();
+        }
     }
-    pooled.copy_from_slice(&out);
     Ok(())
 }
 
-/// Strictly projects pooled hidden states through the classifier head (`classifier.weight` /
-/// `classifier.out_proj.weight` / `cls.weight` / `score.weight` / `output.weight` + optional bias),
-/// failing closed if no classifier head tensor exists or shapes mismatch.
-pub(crate) fn project_classifier_logits_strict(
+/// Strictly projects pooled hidden states through the matching `HuggingFace` classification head:
+/// - `RobertaClassificationHead`: `classifier.dense` + `tanh` -> `classifier.out_proj`
+/// - `ModernBertPredictionHead`: `head.dense` + `GELU` -> optional `head.norm` -> `classifier`
+/// - `DeBERTa-v3` `ContextPooler`: `pooler.dense` + `GELU` -> `classifier`
+/// - `BertForSequenceClassification`: `bert.pooler.dense` + `tanh` -> `classifier`
+pub(crate) fn project_classifier_logits_with_options(
     weights: &dyn ModelWeights,
     pooled: &[f32],
     expected_labels: Option<usize>,
+    gelu_pooler: bool,
+    norm_eps: f32,
 ) -> Result<Vec<f32>, K3Error> {
     let hidden_dim = pooled.len();
     let head_view =
@@ -663,7 +670,38 @@ pub(crate) fn project_classifier_logits_strict(
     }
 
     let mut pooled_buf = pooled.to_vec();
-    apply_optional_pooler_dense(weights, &mut pooled_buf)?;
+    if head_view.name() == "classifier.out_proj.weight" {
+        if let Some(dense_view) =
+            resolve_optional_tensor(weights, &["classifier.dense.weight".to_owned()])?
+        {
+            apply_dense_projection(weights, &dense_view, &mut pooled_buf, false)?;
+        }
+    } else if let Some(head_dense) =
+        resolve_optional_tensor(weights, &["head.dense.weight".to_owned()])?
+    {
+        apply_dense_projection(weights, &head_dense, &mut pooled_buf, true)?;
+        if let Some((head_norm_w, head_norm_b)) =
+            resolve_optional_norm(weights, &["head.norm.weight".to_owned()], hidden_dim)?
+        {
+            let mut normed = vec![0.0_f32; hidden_dim];
+            layernorm_compat(
+                &mut normed,
+                &pooled_buf,
+                &head_norm_w,
+                head_norm_b.as_deref(),
+                norm_eps,
+            )?;
+            pooled_buf.copy_from_slice(&normed);
+        }
+    } else if let Some(pooler_view) =
+        resolve_optional_tensor(weights, &bert_pooler_dense_candidates())?
+    {
+        apply_dense_projection(weights, &pooler_view, &mut pooled_buf, gelu_pooler)?;
+    } else if let Some(classifier_dense) =
+        resolve_optional_tensor(weights, &["classifier.dense.weight".to_owned()])?
+    {
+        apply_dense_projection(weights, &classifier_dense, &mut pooled_buf, false)?;
+    }
 
     let mut logits = vec![0.0_f32; out_labels];
     matvec_any(&mut logits, &head_view, &pooled_buf)?;
@@ -675,6 +713,17 @@ pub(crate) fn project_classifier_logits_strict(
     )?;
     add_optional_bias(&mut logits, bias.as_deref(), "classifier.bias")?;
     Ok(logits)
+}
+
+/// Strictly projects pooled hidden states through the classifier head (`classifier.weight` /
+/// `classifier.out_proj.weight` / `cls.weight` / `score.weight` / `output.weight` + optional bias),
+/// failing closed if no classifier head tensor exists or shapes mismatch.
+pub(crate) fn project_classifier_logits_strict(
+    weights: &dyn ModelWeights,
+    pooled: &[f32],
+    expected_labels: Option<usize>,
+) -> Result<Vec<f32>, K3Error> {
+    project_classifier_logits_with_options(weights, pooled, expected_labels, false, 1e-5)
 }
 
 fn resolve_head_label_count(head: &TensorView<'_>, hidden_dim: usize) -> Result<usize, K3Error> {

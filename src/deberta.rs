@@ -11,16 +11,16 @@ use jero_core::{
 };
 
 use crate::kernels_compat::{
-    compute_deberta_rel_pos_bucket_compat, deberta_disentangled_attention_compat,
-    decode_norm_weights, dequantize_embedding_row, gelu_compat, layernorm_compat, matvec_any,
+    add_bias_seq_inplace, compute_deberta_rel_pos_bucket_compat,
+    deberta_disentangled_attention_compat, decode_norm_weights, dequantize_embedding_row,
+    gelu_compat, layernorm_compat, layernorm_seq_inplace, matmul_any,
 };
 use crate::weights::{
-    add_optional_bias, apply_optional_final_norm, attn_k_candidates, attn_norm_candidates,
-    attn_output_candidates, attn_q_candidates, attn_v_candidates, embed_encoder_sequence,
-    ffn_down_candidates, ffn_norm_candidates, ffn_up_candidates, find_tensor_desc,
-    infer_num_labels_from_metadata, maybe_finalize_embedding_output,
-    project_classifier_logits_strict, resolve_optional_bias, resolve_optional_tensor,
-    resolve_required_norm, resolve_required_tensor,
+    apply_optional_final_norm, attn_k_candidates, attn_norm_candidates, attn_output_candidates,
+    attn_q_candidates, attn_v_candidates, embed_encoder_sequence, ffn_down_candidates,
+    ffn_norm_candidates, ffn_up_candidates, find_tensor_desc, infer_num_labels_from_metadata,
+    maybe_finalize_embedding_output, project_classifier_logits_with_options, resolve_optional_bias,
+    resolve_optional_tensor, resolve_required_norm, resolve_required_tensor,
 };
 
 const DEBERTA_NORM_EPS: f32 = 1e-7;
@@ -357,7 +357,6 @@ fn deberta_run_attention_sublayer(
     let mut k_buf = vec![0.0_f32; seq_len * attn_dim];
     let mut v_buf = vec![0.0_f32; seq_len * attn_dim];
     let mut attn_out_buf = vec![0.0_f32; seq_len * attn_dim];
-    let mut norm_tok = vec![0.0_f32; hidden_dim];
 
     let (attn_norm_w, attn_norm_b) = resolve_required_norm(
         weights,
@@ -384,23 +383,12 @@ fn deberta_run_attention_sublayer(
     let k_b = resolve_optional_bias(weights, k_w.name(), &[], attn_dim)?;
     let v_b = resolve_optional_bias(weights, v_w.name(), &[], attn_dim)?;
 
-    for pos in 0..seq_len {
-        let tok_in = &seq_hidden[pos * hidden_dim..(pos + 1) * hidden_dim];
-        layernorm_compat(
-            &mut norm_tok,
-            tok_in,
-            &attn_norm_w,
-            attn_norm_b.as_deref(),
-            DEBERTA_NORM_EPS,
-        )?;
-        let dst = pos * attn_dim..(pos + 1) * attn_dim;
-        matvec_any(&mut q_buf[dst.clone()], &q_w, &norm_tok)?;
-        add_optional_bias(&mut q_buf[dst.clone()], q_b.as_deref(), q_w.name())?;
-        matvec_any(&mut k_buf[dst.clone()], &k_w, &norm_tok)?;
-        add_optional_bias(&mut k_buf[dst.clone()], k_b.as_deref(), k_w.name())?;
-        matvec_any(&mut v_buf[dst.clone()], &v_w, &norm_tok)?;
-        add_optional_bias(&mut v_buf[dst], v_b.as_deref(), v_w.name())?;
-    }
+    matmul_any(&mut q_buf, &q_w, seq_hidden, seq_len)?;
+    add_bias_seq_inplace(&mut q_buf, q_b.as_deref(), seq_len, attn_dim, q_w.name())?;
+    matmul_any(&mut k_buf, &k_w, seq_hidden, seq_len)?;
+    add_bias_seq_inplace(&mut k_buf, k_b.as_deref(), seq_len, attn_dim, k_w.name())?;
+    matmul_any(&mut v_buf, &v_w, seq_hidden, seq_len)?;
+    add_bias_seq_inplace(&mut v_buf, v_b.as_deref(), seq_len, attn_dim, v_w.name())?;
 
     deberta_disentangled_attention_compat(
         &mut attn_out_buf,
@@ -421,17 +409,26 @@ fn deberta_run_attention_sublayer(
         &format!("blk.{layer}.attn_output.weight"),
     )?;
     let attn_out_b = resolve_optional_bias(weights, attn_out_w.name(), &[], hidden_dim)?;
-    let mut attn_proj = vec![0.0_f32; hidden_dim];
-    for pos in 0..seq_len {
-        let attn_tok = &attn_out_buf[pos * attn_dim..(pos + 1) * attn_dim];
-        matvec_any(&mut attn_proj, &attn_out_w, attn_tok)?;
-        add_optional_bias(&mut attn_proj, attn_out_b.as_deref(), attn_out_w.name())?;
-        let tok_slice = &mut seq_hidden[pos * hidden_dim..(pos + 1) * hidden_dim];
-        for (dst, &delta) in tok_slice.iter_mut().zip(attn_proj.iter()) {
-            *dst += delta;
-        }
+    let mut attn_proj_buf = vec![0.0_f32; seq_len * hidden_dim];
+    matmul_any(&mut attn_proj_buf, &attn_out_w, &attn_out_buf, seq_len)?;
+    add_bias_seq_inplace(
+        &mut attn_proj_buf,
+        attn_out_b.as_deref(),
+        seq_len,
+        hidden_dim,
+        attn_out_w.name(),
+    )?;
+    for (dst, &delta) in seq_hidden.iter_mut().zip(attn_proj_buf.iter()) {
+        *dst += delta;
     }
-    Ok(())
+    layernorm_seq_inplace(
+        seq_hidden,
+        seq_len,
+        hidden_dim,
+        &attn_norm_w,
+        attn_norm_b.as_deref(),
+        DEBERTA_NORM_EPS,
+    )
 }
 
 fn deberta_run_ffn_sublayer(
@@ -466,32 +463,39 @@ fn deberta_run_ffn_sublayer(
     )?;
     let ffn_down_b = resolve_optional_bias(weights, ffn_down_w.name(), &[], hidden_dim)?;
 
-    let mut norm_tok = vec![0.0_f32; hidden_dim];
-    let mut ffn_up = vec![0.0_f32; actual_ffn_dim];
-    let mut ffn_act = vec![0.0_f32; actual_ffn_dim];
-    let mut ffn_down = vec![0.0_f32; hidden_dim];
+    let mut ffn_up_buf = vec![0.0_f32; seq_len * actual_ffn_dim];
+    let mut ffn_act_buf = vec![0.0_f32; seq_len * actual_ffn_dim];
+    let mut ffn_down_buf = vec![0.0_f32; seq_len * hidden_dim];
 
-    for pos in 0..seq_len {
-        let tok_slice = &mut seq_hidden[pos * hidden_dim..(pos + 1) * hidden_dim];
-        layernorm_compat(
-            &mut norm_tok,
-            tok_slice,
-            &ffn_norm_w,
-            ffn_norm_b.as_deref(),
-            DEBERTA_NORM_EPS,
-        )?;
-        matvec_any(&mut ffn_up, &ffn_up_w, &norm_tok)?;
-        add_optional_bias(&mut ffn_up, ffn_up_b.as_deref(), ffn_up_w.name())?;
-        gelu_compat(&mut ffn_act, &ffn_up)?;
-        matvec_any(&mut ffn_down, &ffn_down_w, &ffn_act)?;
-        add_optional_bias(&mut ffn_down, ffn_down_b.as_deref(), ffn_down_w.name())?;
+    matmul_any(&mut ffn_up_buf, &ffn_up_w, seq_hidden, seq_len)?;
+    add_bias_seq_inplace(
+        &mut ffn_up_buf,
+        ffn_up_b.as_deref(),
+        seq_len,
+        actual_ffn_dim,
+        ffn_up_w.name(),
+    )?;
+    gelu_compat(&mut ffn_act_buf, &ffn_up_buf)?;
+    matmul_any(&mut ffn_down_buf, &ffn_down_w, &ffn_act_buf, seq_len)?;
+    add_bias_seq_inplace(
+        &mut ffn_down_buf,
+        ffn_down_b.as_deref(),
+        seq_len,
+        hidden_dim,
+        ffn_down_w.name(),
+    )?;
 
-        for (dst, &delta) in tok_slice.iter_mut().zip(ffn_down.iter()) {
-            *dst += delta;
-        }
+    for (dst, &delta) in seq_hidden.iter_mut().zip(ffn_down_buf.iter()) {
+        *dst += delta;
     }
-
-    Ok(())
+    layernorm_seq_inplace(
+        seq_hidden,
+        seq_len,
+        hidden_dim,
+        &ffn_norm_w,
+        ffn_norm_b.as_deref(),
+        DEBERTA_NORM_EPS,
+    )
 }
 
 impl ArchRecipe for DebertaV3Recipe {
@@ -553,7 +557,8 @@ impl ArchRecipe for DebertaV3Recipe {
         let hidden_dim = self.hidden_dim;
         let attn_dim = self.n_heads * self.head_dim;
 
-        let mut seq_hidden = embed_encoder_sequence(weights, &prompt, None, hidden_dim, false)?;
+        let mut seq_hidden =
+            embed_encoder_sequence(weights, &prompt, None, hidden_dim, false, DEBERTA_NORM_EPS)?;
         let rel_pos =
             DebertaRelPosBuffers::build(weights, seq_len, attn_dim, self.max_relative_positions)?;
 
@@ -608,8 +613,13 @@ impl ArchRecipe for DebertaV3Recipe {
         }
 
         let cls_state = &seq_hidden[..hidden_dim];
-        let mut class_probs =
-            project_classifier_logits_strict(weights, cls_state, Some(out_labels))?;
+        let mut class_probs = project_classifier_logits_with_options(
+            weights,
+            cls_state,
+            Some(out_labels),
+            true,
+            DEBERTA_NORM_EPS,
+        )?;
         softmax_probabilities_inplace(&mut class_probs)?;
 
         let out_logits = ctx.logits_mut();
