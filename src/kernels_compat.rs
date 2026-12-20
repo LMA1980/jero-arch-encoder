@@ -1695,3 +1695,305 @@ pub(crate) fn rerank_sigmoid_scores_compat(
         Ok(())
     }
 }
+
+/// Applies numerically stable softmax in place, failing closed on empty slices or non-finite values.
+pub(crate) fn softmax_checked_inplace(
+    logits: &mut [f32],
+    tensor_name: &str,
+) -> Result<(), K3Error> {
+    if logits.is_empty() {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: 0,
+            reason: "cannot apply softmax to empty logits slice".to_owned(),
+        });
+    }
+    let mut max_val = f64::NEG_INFINITY;
+    for (idx, &v) in logits.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: tensor_name.to_owned(),
+                offset: idx.saturating_mul(size_of::<f32>()),
+                byte_len: size_of::<f32>(),
+                buffer_len: size_of_val(logits),
+                reason: format!("non-finite logit value {v} at index {idx}"),
+            });
+        }
+        max_val = max_val.max(f64::from(v));
+    }
+    let mut sum_exp = 0.0_f64;
+    let mut exps = Vec::with_capacity(logits.len());
+    for &v in logits.iter() {
+        let e = (f64::from(v) - max_val).exp();
+        sum_exp += e;
+        exps.push(e);
+    }
+    if !(sum_exp.is_finite() && sum_exp > 0.0) {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: 0,
+            byte_len: size_of_val(logits),
+            buffer_len: size_of_val(logits),
+            reason: "softmax denominator became non-positive or non-finite".to_owned(),
+        });
+    }
+    let inv_sum = 1.0_f64 / sum_exp;
+    for (slot, e) in logits.iter_mut().zip(exps) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "softmax probability is strictly bounded within [0.0, 1.0]"
+        )]
+        {
+            *slot = (e * inv_sum) as f32;
+        }
+    }
+    Ok(())
+}
+
+/// Computes a numerically stable logistic sigmoid in `[0.0, 1.0]`.
+#[must_use]
+pub(crate) fn sigmoid_f32_stable(x: f32) -> f32 {
+    if x >= 88.0 {
+        1.0
+    } else if x <= -88.0 {
+        0.0
+    } else if x >= 0.0 {
+        (1.0 / (1.0 + (-x).exp())).clamp(0.0, 1.0)
+    } else {
+        let e = x.exp();
+        (e / (1.0 + e)).clamp(0.0, 1.0)
+    }
+}
+
+/// L2-normalizes `vec` in place, returning its pre-normalization norm.
+///
+/// Fails closed on empty slices, non-finite values, or zero-norm vectors.
+pub(crate) fn l2_normalize_inplace(vec: &mut [f32], tensor_name: &str) -> Result<f32, K3Error> {
+    if vec.is_empty() {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: 0,
+            reason: "cannot L2-normalize an empty vector".to_owned(),
+        });
+    }
+    let mut sum_sq = 0.0_f64;
+    for (idx, &v) in vec.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: tensor_name.to_owned(),
+                offset: idx.saturating_mul(size_of::<f32>()),
+                byte_len: size_of::<f32>(),
+                buffer_len: size_of_val(vec),
+                reason: format!("non-finite vector element {v} at index {idx}"),
+            });
+        }
+        let vf = f64::from(v);
+        sum_sq += vf * vf;
+    }
+    let norm = sum_sq.sqrt();
+    if !(norm.is_finite() && norm > 0.0) {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: 0,
+            byte_len: size_of_val(vec),
+            buffer_len: size_of_val(vec),
+            reason: "cannot L2-normalize zero-norm or non-finite vector".to_owned(),
+        });
+    }
+    let inv = 1.0_f64 / norm;
+    for slot in vec.iter_mut() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "normalized components are bounded within [-1.0, 1.0]"
+        )]
+        {
+            *slot = (f64::from(*slot) * inv) as f32;
+        }
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "vector norm returned as f32 for caller metadata"
+    )]
+    Ok(norm as f32)
+}
+
+/// Computes checked cosine similarity between two equal-length non-zero finite vectors.
+pub(crate) fn cosine_similarity_checked(a: &[f32], b: &[f32]) -> Result<f32, K3Error> {
+    if a.is_empty() || a.len() != b.len() {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "cosine_similarity".to_owned(),
+            offset: 0,
+            byte_len: size_of_val(a),
+            buffer_len: size_of_val(b),
+            reason: format!(
+                "cosine similarity requires matching non-empty vectors ({} vs {})",
+                a.len(),
+                b.len()
+            ),
+        });
+    }
+    let mut dot = 0.0_f64;
+    let mut norm_a = 0.0_f64;
+    let mut norm_b = 0.0_f64;
+    for (idx, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        if !(x.is_finite() && y.is_finite()) {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "cosine_similarity".to_owned(),
+                offset: idx.saturating_mul(size_of::<f32>()),
+                byte_len: size_of::<f32>(),
+                buffer_len: size_of_val(a),
+                reason: format!("non-finite input at index {idx} ({x}, {y})"),
+            });
+        }
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        norm_a += xf * xf;
+        norm_b += yf * yf;
+    }
+    let denom = (norm_a * norm_b).sqrt();
+    if !(denom.is_finite() && denom > 0.0) {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "cosine_similarity".to_owned(),
+            offset: 0,
+            byte_len: size_of_val(a),
+            buffer_len: size_of_val(b),
+            reason: "cosine similarity requires non-zero vector norms".to_owned(),
+        });
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "cosine similarity is strictly bounded within [-1.0, 1.0]"
+    )]
+    Ok((dot / denom).clamp(-1.0, 1.0) as f32)
+}
+
+/// Evaluates multi-head causal self-attention (`k_pos <= q_pos`) with optional monotonic
+/// exponential distance decay (`decay_gamma >= 0.0`) used by `SASRec` (`gamma == 0.0`) and
+/// `AKT` (`gamma > 0.0`).
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "causal attention accepts output, q, k, v, seq_len, n_heads, head_dim, and decay_gamma"
+)]
+pub(crate) fn causal_self_attention_compat(
+    out: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    decay_gamma: f32,
+) -> Result<(), K3Error> {
+    let attn_dim = n_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: "causal_attention".to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: 0,
+            reason: "attn_dim overflowed usize".to_owned(),
+        })?;
+    let expected = seq_len
+        .checked_mul(attn_dim)
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: "causal_attention".to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: 0,
+            reason: "causal attention buffer size overflowed usize".to_owned(),
+        })?;
+    if seq_len == 0
+        || attn_dim == 0
+        || out.len() != expected
+        || q.len() != expected
+        || k.len() != expected
+        || v.len() != expected
+        || !decay_gamma.is_finite()
+        || decay_gamma < 0.0
+    {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "causal_attention".to_owned(),
+            offset: 0,
+            byte_len: out.len(),
+            buffer_len: expected,
+            reason: "invalid causal attention dimensions, slice lengths, or decay_gamma".to_owned(),
+        });
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
+    let scale = 1.0_f32 / (head_dim as f32).sqrt();
+    let mut scores = vec![0.0_f32; seq_len];
+
+    for q_pos in 0..seq_len {
+        for h in 0..n_heads {
+            let h_off = h * head_dim;
+            let q_slice = &q[q_pos * attn_dim + h_off..q_pos * attn_dim + h_off + head_dim];
+            let valid_len = q_pos + 1;
+            let mut max_score = f32::NEG_INFINITY;
+            for k_pos in 0..valid_len {
+                let k_slice = &k[k_pos * attn_dim + h_off..k_pos * attn_dim + h_off + head_dim];
+                let raw = dot_product_f32_compat(q_slice, k_slice) * scale;
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "bounded sequence distance fits cleanly in f32"
+                )]
+                let dist = (q_pos - k_pos) as f32;
+                let s = raw - decay_gamma * dist;
+                scores[k_pos] = s;
+                max_score = max_score.max(s);
+            }
+            if !max_score.is_finite() {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: "causal_attention".to_owned(),
+                    offset: 0,
+                    byte_len: 0,
+                    buffer_len: expected,
+                    reason: "non-finite attention score".to_owned(),
+                });
+            }
+            let mut sum_exp = 0.0_f64;
+            for slot in &mut scores[..valid_len] {
+                let e = f64::from(*slot - max_score).exp();
+                sum_exp += e;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "shifted exp lies within [0.0, 1.0]"
+                )]
+                {
+                    *slot = e as f32;
+                }
+            }
+            let inv = if sum_exp > 0.0 && sum_exp.is_finite() {
+                1.0_f64 / sum_exp
+            } else {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "bounded sequence length fits cleanly in f64"
+                )]
+                {
+                    1.0_f64 / (valid_len as f64)
+                }
+            };
+            let out_slice = &mut out[q_pos * attn_dim + h_off..q_pos * attn_dim + h_off + head_dim];
+            out_slice.fill(0.0);
+            for (k_pos, &weight_raw) in scores[..valid_len].iter().enumerate() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "attention probability lies within [0.0, 1.0]"
+                )]
+                let weight = (f64::from(weight_raw) * inv) as f32;
+                let v_slice = &v[k_pos * attn_dim + h_off..k_pos * attn_dim + h_off + head_dim];
+                for (dst, &vv) in out_slice.iter_mut().zip(v_slice.iter()) {
+                    *dst += weight * vv;
+                }
+            }
+        }
+    }
+    Ok(())
+}

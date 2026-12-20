@@ -418,6 +418,133 @@ pub(crate) fn classifier_bias_candidates() -> Vec<String> {
     .collect()
 }
 
+/// Candidate names for extractive QA span head weights (`[hidden_dim, 2]` or `[2, hidden_dim]`).
+pub(crate) fn qa_head_candidates() -> Vec<String> {
+    ["qa_outputs.weight", "qa.weight", "span_outputs.weight"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Candidate names for extractive QA span head biases (`[2]`).
+pub(crate) fn qa_bias_candidates() -> Vec<String> {
+    ["qa_outputs.bias", "qa.bias", "span_outputs.bias"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Strictly projects a single feature vector through a named linear head (`head_candidates` +
+/// optional `bias_candidates`), validating exact input/output dimensions and finite outputs.
+pub(crate) fn project_named_head_logits(
+    weights: &dyn ModelWeights,
+    input: &[f32],
+    head_candidates: &[String],
+    bias_candidates: &[String],
+    canonical_name: &str,
+    expected_out: Option<usize>,
+) -> Result<Vec<f32>, K3Error> {
+    let in_dim = input.len();
+    let head_view = resolve_required_tensor(weights, head_candidates, canonical_name)?;
+    let out_dim = match expected_out {
+        Some(n) => n,
+        None => resolve_head_label_count(&head_view, in_dim)?,
+    };
+    if out_dim == 0 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: head_view.name().to_owned(),
+            offset: head_view.offset(),
+            byte_len: head_view.byte_len(),
+            buffer_len: head_view.as_bytes().len(),
+            reason: format!("head '{canonical_name}' output dimension must be > 0"),
+        });
+    }
+    let mut logits = vec![0.0_f32; out_dim];
+    matvec_any(&mut logits, &head_view, input)?;
+    let bias = resolve_optional_bias(weights, head_view.name(), bias_candidates, out_dim)?;
+    add_optional_bias(&mut logits, bias.as_deref(), head_view.name())?;
+    for (idx, &v) in logits.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: head_view.name().to_owned(),
+                offset: idx.saturating_mul(size_of::<f32>()),
+                byte_len: size_of::<f32>(),
+                buffer_len: size_of_val(logits.as_slice()),
+                reason: format!("head '{canonical_name}' produced non-finite logit {v}"),
+            });
+        }
+    }
+    Ok(logits)
+}
+
+/// Strictly projects unpooled sequence hidden states `[seq_len, hidden_dim]` through a linear head
+/// into flattened `[seq_len * out_dim]` logits.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sequence head projection accepts weights, hidden states, shape, head/bias candidates, name, and expected output dim"
+)]
+pub(crate) fn project_sequence_head_logits(
+    weights: &dyn ModelWeights,
+    seq_hidden: &[f32],
+    seq_len: usize,
+    hidden_dim: usize,
+    head_candidates: &[String],
+    bias_candidates: &[String],
+    canonical_name: &str,
+    expected_out: Option<usize>,
+) -> Result<(usize, Vec<f32>), K3Error> {
+    if seq_len == 0 || hidden_dim == 0 || seq_hidden.len() != seq_len.saturating_mul(hidden_dim) {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: canonical_name.to_owned(),
+            offset: 0,
+            byte_len: size_of_val(seq_hidden),
+            buffer_len: seq_len
+                .saturating_mul(hidden_dim)
+                .saturating_mul(size_of::<f32>()),
+            reason: format!(
+                "sequence hidden state length {} != seq_len({seq_len}) * hidden_dim({hidden_dim})",
+                seq_hidden.len()
+            ),
+        });
+    }
+    let head_view = resolve_required_tensor(weights, head_candidates, canonical_name)?;
+    let out_dim = match expected_out {
+        Some(n) => n,
+        None => resolve_head_label_count(&head_view, hidden_dim)?,
+    };
+    if out_dim == 0 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: head_view.name().to_owned(),
+            offset: head_view.offset(),
+            byte_len: head_view.byte_len(),
+            buffer_len: head_view.as_bytes().len(),
+            reason: format!("head '{canonical_name}' output dimension must be > 0"),
+        });
+    }
+    let bias = resolve_optional_bias(weights, head_view.name(), bias_candidates, out_dim)?;
+    let mut flat = vec![0.0_f32; seq_len * out_dim];
+    for pos in 0..seq_len {
+        let src = &seq_hidden[pos * hidden_dim..(pos + 1) * hidden_dim];
+        let dst = &mut flat[pos * out_dim..(pos + 1) * out_dim];
+        matvec_any(dst, &head_view, src)?;
+        add_optional_bias(dst, bias.as_deref(), head_view.name())?;
+        for (idx, &v) in dst.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: head_view.name().to_owned(),
+                    offset: (pos * out_dim + idx).saturating_mul(size_of::<f32>()),
+                    byte_len: size_of::<f32>(),
+                    buffer_len: size_of_val(flat.as_slice()),
+                    reason: format!(
+                        "head '{canonical_name}' produced non-finite logit {v} at pos={pos}, label={idx}"
+                    ),
+                });
+            }
+        }
+    }
+    Ok((out_dim, flat))
+}
+
 fn validate_embedding_table_rows(
     view: &TensorView<'_>,
     hidden_dim: usize,

@@ -343,7 +343,7 @@ dependencies = [
 [[package]]
 name = "jero-core"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-core.git?branch=main#3c011e290000338e7a9e55cf04cf58ff5c902287"
+source = "git+https://github.com/LMA1980/jero-core.git?branch=main#28e200da71dc56a83b4f3b78e4faf52124a032a3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -359,7 +359,7 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#af13d6ac2b23b0a775bb2fee87bcd9a522fd1a2e"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#6caa2de4c84f5bf5717ef5ffbc7a3d64c0fc5ef2"
 dependencies = [
  "jero-core",
  "rayon",
@@ -588,9 +588,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
