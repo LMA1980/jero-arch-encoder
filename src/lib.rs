@@ -10,14 +10,42 @@
 pub mod deberta;
 mod kernels_compat;
 pub mod modernbert;
+pub mod narrative;
+pub mod nli;
+pub mod pedagogy_security;
+pub mod personalization;
 pub mod rerank;
+pub mod token_qa;
 mod weights;
 
 use jero_core::{ArchRecipe, ModelMetadata};
 
 pub use deberta::{DebertaRelPosBuffers, DebertaV3Recipe};
 pub use modernbert::{EncoderFfnActivation, ModernBertRecipe};
+pub use narrative::{
+    DialogueSpan, EmotionProsodyTagger, PairwisePreferenceResult, ProsodyCueKind, ProsodyCueSpan,
+    ReadabilityBand, ReadabilityScore, RewardEvaluation, RewardModelHead, RewardObjective,
+    SpeakerAttribution, SpeakerAttributionHead, score_readability, segment_dialogue_spans,
+};
+pub use nli::{
+    NliClassificationResult, NliHypothesisScore, NliLabelMapping, NliNormalizationMode,
+    NliZeroShotClassifierRecipe,
+};
+pub use pedagogy_security::{
+    AktConfig, AktModel, BasicBlockEncoder, FSRS_DECAY, FSRS_FACTOR, FsrsPrediction,
+    InteractionRecord, LogBertAnomalyReport, LogBertConfig, LogBertEncoder, NeuralFsrsHead,
+    SocraticGiveawayHead, SocraticRubricVerdict, fsrs_half_life_days, fsrs_retrievability,
+    normalize_asm_instruction, normalize_log_template,
+};
+pub use personalization::{
+    CandidateDomain, DEFAULT_SASREC_MAX_PARAM_BYTES, DiversityRerankConfig, DiversityReranker,
+    RerankCandidate, SasRecConfig, SasRecModel, SasRecState, ndcg_at_k,
+};
 pub use rerank::{CrossEncoderRerankRecipe, RerankScoringMode};
+pub use token_qa::{
+    EncoderBackbone, EntitySpan, ExtractiveQaSpanRecipe, QaSpanPrediction,
+    TokenClassificationOutput, TokenClassificationRecipe, TokenSpan, merge_bio_entities,
+};
 
 /// Canonical crate identifier for this architecture recipe package.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
@@ -40,6 +68,18 @@ pub fn resolve_encoder_recipe(
 ) -> Option<Box<dyn ArchRecipe>> {
     match arch {
         "deberta-v3" => Some(Box::new(DebertaV3Recipe::from_metadata(metadata))),
+        "token-classifier" | "ner" | "pii" => {
+            TokenClassificationRecipe::from_metadata("bert", metadata)
+                .map(|r| Box::new(r) as Box<dyn ArchRecipe>)
+        }
+        "qa-span" | "extractive-qa" => ExtractiveQaSpanRecipe::from_metadata("bert", metadata)
+            .map(|r| Box::new(r) as Box<dyn ArchRecipe>),
+        "nli" | "zero-shot-nli" | "modernbert-nli" => {
+            NliZeroShotClassifierRecipe::from_metadata("modernbert", metadata)
+                .map(|r| Box::new(r) as Box<dyn ArchRecipe>)
+        }
+        "deberta-nli" => NliZeroShotClassifierRecipe::from_metadata("deberta-v3", metadata)
+            .map(|r| Box::new(r) as Box<dyn ArchRecipe>),
         "cross-encoder" | "reranker" | "bge-reranker" | "jina-reranker" | "modernbert-reranker" => {
             CrossEncoderRerankRecipe::from_metadata(arch, metadata)
                 .map(|r| Box::new(r) as Box<dyn ArchRecipe>)

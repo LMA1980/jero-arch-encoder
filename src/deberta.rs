@@ -23,7 +23,7 @@ use crate::weights::{
     resolve_optional_tensor, resolve_required_norm, resolve_required_tensor,
 };
 
-const DEBERTA_NORM_EPS: f32 = 1e-7;
+pub(crate) const DEBERTA_NORM_EPS: f32 = 1e-7;
 
 /// Zero-KV `DeBERTa-v3` disentangled-attention encoder classification recipe.
 ///
@@ -134,6 +134,87 @@ impl DebertaV3Recipe {
         }
 
         recipe
+    }
+
+    /// Executes the zero-KV `DeBERTa-v3` disentangled-attention encoder stack over `tokens`
+    /// (with optional `segment_ids`), returning unpooled `[tokens.len() * hidden_dim]` hidden states.
+    pub(crate) fn encode_sequence(
+        &self,
+        tokens: &[u32],
+        segment_ids: Option<&[u32]>,
+        n_ctx: usize,
+        weights: &dyn ModelWeights,
+    ) -> Result<Vec<f32>, K3Error> {
+        if tokens.is_empty() {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "deberta-v3".to_owned(),
+                reason: "DeBERTa-v3 prompt_tokens cannot be empty".to_owned(),
+            });
+        }
+
+        let seq_len = tokens.len();
+        if seq_len > n_ctx {
+            return Err(K3Error::ContextLengthExceeded {
+                requested_tokens: seq_len,
+                max_context_tokens: n_ctx,
+            });
+        }
+
+        if self.num_layers == 0
+            || self.hidden_dim == 0
+            || self.n_heads == 0
+            || self.head_dim == 0
+            || self.max_relative_positions == 0
+        {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "deberta-v3".to_owned(),
+                reason: format!(
+                    "invalid DeBERTa-v3 geometry: layers={}, hidden={}, heads={}, head_dim={}, max_rel={}",
+                    self.num_layers,
+                    self.hidden_dim,
+                    self.n_heads,
+                    self.head_dim,
+                    self.max_relative_positions
+                ),
+            });
+        }
+
+        let hidden_dim = self.hidden_dim;
+        let attn_dim = self.n_heads * self.head_dim;
+
+        let mut seq_hidden = embed_encoder_sequence(
+            weights,
+            tokens,
+            segment_ids,
+            hidden_dim,
+            false,
+            DEBERTA_NORM_EPS,
+        )?;
+        let rel_pos =
+            DebertaRelPosBuffers::build(weights, seq_len, attn_dim, self.max_relative_positions)?;
+
+        for layer in 0..self.num_layers {
+            deberta_run_layer(
+                layer,
+                seq_len,
+                hidden_dim,
+                self.n_heads,
+                self.head_dim,
+                &rel_pos,
+                &mut seq_hidden,
+                weights,
+            )?;
+        }
+
+        apply_optional_final_norm(
+            weights,
+            &mut seq_hidden,
+            seq_len,
+            hidden_dim,
+            DEBERTA_NORM_EPS,
+        )?;
+
+        Ok(seq_hidden)
     }
 }
 
@@ -520,68 +601,9 @@ impl ArchRecipe for DebertaV3Recipe {
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
         let prompt = ctx.prompt_tokens().to_vec();
-        if prompt.is_empty() {
-            return Err(K3Error::CapabilityMismatch {
-                architecture: "deberta-v3".to_owned(),
-                reason: "DeBERTa-v3 classification prompt_tokens cannot be empty".to_owned(),
-            });
-        }
-
         let seq_len = prompt.len();
-        if seq_len > ctx.n_ctx() {
-            return Err(K3Error::ContextLengthExceeded {
-                requested_tokens: seq_len,
-                max_context_tokens: ctx.n_ctx(),
-            });
-        }
-
-        if self.num_layers == 0
-            || self.hidden_dim == 0
-            || self.n_heads == 0
-            || self.head_dim == 0
-            || self.max_relative_positions == 0
-        {
-            return Err(K3Error::CapabilityMismatch {
-                architecture: "deberta-v3".to_owned(),
-                reason: format!(
-                    "invalid DeBERTa-v3 geometry: layers={}, hidden={}, heads={}, head_dim={}, max_rel={}",
-                    self.num_layers,
-                    self.hidden_dim,
-                    self.n_heads,
-                    self.head_dim,
-                    self.max_relative_positions
-                ),
-            });
-        }
-
         let hidden_dim = self.hidden_dim;
-        let attn_dim = self.n_heads * self.head_dim;
-
-        let mut seq_hidden =
-            embed_encoder_sequence(weights, &prompt, None, hidden_dim, false, DEBERTA_NORM_EPS)?;
-        let rel_pos =
-            DebertaRelPosBuffers::build(weights, seq_len, attn_dim, self.max_relative_positions)?;
-
-        for layer in 0..self.num_layers {
-            deberta_run_layer(
-                layer,
-                seq_len,
-                hidden_dim,
-                self.n_heads,
-                self.head_dim,
-                &rel_pos,
-                &mut seq_hidden,
-                weights,
-            )?;
-        }
-
-        apply_optional_final_norm(
-            weights,
-            &mut seq_hidden,
-            seq_len,
-            hidden_dim,
-            DEBERTA_NORM_EPS,
-        )?;
+        let seq_hidden = self.encode_sequence(&prompt, None, ctx.n_ctx(), weights)?;
 
         let handled_embedding = maybe_finalize_embedding_output(
             ctx,
