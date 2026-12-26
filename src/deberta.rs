@@ -138,6 +138,10 @@ impl DebertaV3Recipe {
 
     /// Executes the zero-KV `DeBERTa-v3` disentangled-attention encoder stack over `tokens`
     /// (with optional `segment_ids`), returning unpooled `[tokens.len() * hidden_dim]` hidden states.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates DeBERTa-v3 embedding, relative bucket prep, and cached/uncached layer execution"
+    )]
     pub(crate) fn encode_sequence(
         &self,
         tokens: &[u32],
@@ -190,30 +194,135 @@ impl DebertaV3Recipe {
             false,
             DEBERTA_NORM_EPS,
         )?;
-        let rel_pos =
-            DebertaRelPosBuffers::build(weights, seq_len, attn_dim, self.max_relative_positions)?;
-
-        for layer in 0..self.num_layers {
-            deberta_run_layer(
-                layer,
-                seq_len,
-                hidden_dim,
-                self.n_heads,
-                self.head_dim,
-                &rel_pos,
-                &mut seq_hidden,
-                weights,
-            )?;
-        }
-
-        apply_optional_final_norm(
+        let rel_pos = DebertaRelPosBuffers::build_cached(
             weights,
-            &mut seq_hidden,
             seq_len,
-            hidden_dim,
-            DEBERTA_NORM_EPS,
+            attn_dim,
+            self.max_relative_positions,
         )?;
 
+        thread_local! {
+            static TL_DEBERTA_SCRATCH: core::cell::RefCell<DebertaLayerScratch> =
+                core::cell::RefCell::new(DebertaLayerScratch::new());
+        }
+        let mut run_layers = |scratch: &mut DebertaLayerScratch| -> Result<(), K3Error> {
+            #[cfg(all(
+                feature = "with-kernels",
+                target_os = "macos",
+                target_arch = "aarch64",
+                not(miri)
+            ))]
+            let cached_model =
+                DebertaCachedModel::get_or_build(weights, self.num_layers, hidden_dim, attn_dim)?;
+            #[cfg(all(
+                feature = "with-kernels",
+                target_os = "macos",
+                target_arch = "aarch64",
+                not(miri)
+            ))]
+            if let Some(ref cm) = cached_model
+                && seq_len >= 16
+                && hidden_dim >= 256
+                && attn_dim == hidden_dim
+                && !cm.layers.is_empty()
+                && deberta_run_mps_chain(
+                    cm,
+                    seq_len,
+                    hidden_dim,
+                    self.n_heads,
+                    self.head_dim,
+                    &rel_pos,
+                    &mut seq_hidden,
+                    scratch,
+                )?
+            {
+                if let Some((ref nw, ref nb)) = cm.final_norm {
+                    layernorm_seq_inplace(
+                        &mut seq_hidden,
+                        seq_len,
+                        hidden_dim,
+                        nw,
+                        nb.as_deref(),
+                        DEBERTA_NORM_EPS,
+                    )?;
+                }
+                return Ok(());
+            }
+            for layer in 0..self.num_layers {
+                #[cfg(all(
+                    feature = "with-kernels",
+                    target_os = "macos",
+                    target_arch = "aarch64",
+                    not(miri)
+                ))]
+                if let Some(ref cm) = cached_model {
+                    deberta_run_layer_cached(
+                        &cm.layers[layer],
+                        seq_len,
+                        hidden_dim,
+                        self.n_heads,
+                        self.head_dim,
+                        &rel_pos,
+                        &mut seq_hidden,
+                        weights,
+                        scratch,
+                    )?;
+                    continue;
+                }
+                deberta_run_layer(
+                    layer,
+                    seq_len,
+                    hidden_dim,
+                    self.n_heads,
+                    self.head_dim,
+                    &rel_pos,
+                    &mut seq_hidden,
+                    weights,
+                    scratch,
+                )?;
+            }
+
+            #[cfg(all(
+                feature = "with-kernels",
+                target_os = "macos",
+                target_arch = "aarch64",
+                not(miri)
+            ))]
+            if let Some(ref cm) = cached_model {
+                if let Some((ref nw, ref nb)) = cm.final_norm {
+                    layernorm_seq_inplace(
+                        &mut seq_hidden,
+                        seq_len,
+                        hidden_dim,
+                        nw,
+                        nb.as_deref(),
+                        DEBERTA_NORM_EPS,
+                    )?;
+                }
+                return Ok(());
+            }
+
+            apply_optional_final_norm(
+                weights,
+                &mut seq_hidden,
+                seq_len,
+                hidden_dim,
+                DEBERTA_NORM_EPS,
+            )
+        };
+        let res = TL_DEBERTA_SCRATCH.try_with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                Some(run_layers(&mut scratch))
+            } else {
+                None
+            }
+        });
+        if let Ok(Some(r)) = res {
+            r?;
+        } else {
+            let mut local = DebertaLayerScratch::new();
+            run_layers(&mut local)?;
+        }
         Ok(seq_hidden)
     }
 }
@@ -224,6 +333,18 @@ impl DebertaV3Recipe {
 pub struct DebertaRelPosBuffers {
     /// Flattened `[seq_len, seq_len]` relative position bucket index map.
     pub rel_pos_buckets: Vec<usize>,
+    /// `u32` copy of `rel_pos_buckets` for GPU `Metal` / `MPS` shaders.
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    rel_buckets_u32: Vec<u32>,
+    /// Minimum bucket index observed in `rel_pos_buckets`.
+    pub min_bucket: usize,
+    /// Maximum bucket index observed in `rel_pos_buckets`.
+    pub max_bucket: usize,
     /// Query-side relative position embeddings `[2 * max_rel, attn_dim]`.
     pub q_pos_buf: Vec<f32>,
     /// Key-side relative position embeddings `[2 * max_rel, attn_dim]`.
@@ -252,7 +373,95 @@ fn rel_embeddings_norm_candidates() -> Vec<String> {
     .collect()
 }
 
+fn sample_bytes_hash(raw: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ (raw.len() as u64);
+    let step = (raw.len() / 256).max(1);
+    for &b in raw.iter().step_by(step) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let tail = raw.len().saturating_sub(64);
+    for &b in &raw[tail..] {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct RelPosCacheKey {
+    seq_len: usize,
+    attn_dim: usize,
+    max_rel: usize,
+    rel_ptr: usize,
+    rel_len: usize,
+    rel_hash: u64,
+    norm_ptr: usize,
+    norm_len: usize,
+    norm_hash: u64,
+}
+
 impl DebertaRelPosBuffers {
+    /// Cached variant of [`Self::build`] avoiding repeated `logf` bucket maps and `rel_embeddings`
+    /// row decoding/LayerNorm across forward passes sharing immutable model weights (`>= 16 KiB`).
+    fn build_cached(
+        weights: &dyn ModelWeights,
+        seq_len: usize,
+        attn_dim: usize,
+        max_rel: usize,
+    ) -> Result<std::sync::Arc<Self>, K3Error> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, OnceLock, RwLock};
+        static CACHE: OnceLock<RwLock<HashMap<RelPosCacheKey, Arc<DebertaRelPosBuffers>>>> =
+            OnceLock::new();
+
+        if seq_len == 0 || attn_dim == 0 || max_rel == 0 {
+            return Self::build(weights, seq_len, attn_dim, max_rel).map(Arc::new);
+        }
+        let rel_view = resolve_required_tensor(
+            weights,
+            &rel_embeddings_candidates(),
+            "rel_embeddings.weight",
+        )?;
+        let rel_raw = rel_view.as_bytes();
+        if rel_raw.len() < 16_384 {
+            return Self::build(weights, seq_len, attn_dim, max_rel).map(Arc::new);
+        }
+        let (norm_ptr, norm_len, norm_hash) =
+            match resolve_optional_tensor(weights, &rel_embeddings_norm_candidates())? {
+                Some(nv) => {
+                    let nb = nv.as_bytes();
+                    (nb.as_ptr() as usize, nb.len(), sample_bytes_hash(nb))
+                }
+                None => (0, 0, 0),
+            };
+        let key = RelPosCacheKey {
+            seq_len,
+            attn_dim,
+            max_rel,
+            rel_ptr: rel_raw.as_ptr() as usize,
+            rel_len: rel_raw.len(),
+            rel_hash: sample_bytes_hash(rel_raw),
+            norm_ptr,
+            norm_len,
+            norm_hash,
+        };
+        let map = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(guard) = map.read()
+            && let Some(hit) = guard.get(&key)
+        {
+            return Ok(Arc::clone(hit));
+        }
+        let built = Arc::new(Self::build(weights, seq_len, attn_dim, max_rel)?);
+        if let Ok(mut guard) = map.write() {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&built));
+        }
+        Ok(built)
+    }
+
     /// Hydrates relative position bucket indices and `rel_embeddings.weight` strictly from
     /// `weights`, failing closed with [`K3Error::TensorBoundsError`] when absent or undersized.
     ///
@@ -261,6 +470,10 @@ impl DebertaRelPosBuffers {
     /// Returns [`K3Error::TensorBoundsError`] if `seq_len == 0`, `attn_dim == 0`, `max_rel == 0`,
     /// `rel_embeddings.weight` is missing/truncated/corrupted, or its row count is smaller than
     /// `2 * max_rel`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds and validates DeBERTa relative position buckets and embeddings"
+    )]
     pub fn build(
         weights: &dyn ModelWeights,
         seq_len: usize,
@@ -344,8 +557,42 @@ impl DebertaRelPosBuffers {
         }
 
         let k_pos_buf = q_pos_buf.clone();
+        #[cfg(all(feature = "with-kernels", not(miri)))]
+        if !jero_kernels_rvv::is_f32_slice_finite_fast(&q_pos_buf)
+            || !jero_kernels_rvv::is_f32_slice_finite_fast(&k_pos_buf)
+        {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "deberta-v3".to_owned(),
+                reason: "non-finite value in relative position embeddings".to_owned(),
+            });
+        }
+        let (min_bucket, max_bucket) = rel_pos_buckets
+            .iter()
+            .copied()
+            .fold((num_buckets - 1, 0_usize), |(mn, mx), b| {
+                (mn.min(b), mx.max(b))
+            });
+        #[cfg(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        ))]
+        let rel_buckets_u32: Vec<u32> = rel_pos_buckets
+            .iter()
+            .map(|&b| u32::try_from(b).unwrap_or(0))
+            .collect();
         Ok(Self {
             rel_pos_buckets,
+            #[cfg(all(
+                feature = "with-kernels",
+                target_os = "macos",
+                target_arch = "aarch64",
+                not(miri)
+            ))]
+            rel_buckets_u32,
+            min_bucket,
+            max_bucket,
             q_pos_buf,
             k_pos_buf,
         })
@@ -399,6 +646,726 @@ fn softmax_probabilities_inplace(logits: &mut [f32]) -> Result<(), K3Error> {
     Ok(())
 }
 
+#[cfg(all(
+    feature = "with-kernels",
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(miri)
+))]
+struct DebertaCachedLayer {
+    attn_norm_w: Vec<f32>,
+    attn_norm_b: Option<Vec<f32>>,
+    qkv_w: Vec<f32>,
+    qkv_b: Option<Vec<f32>>,
+    attn_out_w: Vec<f32>,
+    attn_out_b: Option<Vec<f32>>,
+    ffn_norm_w: Vec<f32>,
+    ffn_norm_b: Option<Vec<f32>>,
+    ffn_dim: usize,
+    ffn_up_w: Vec<f32>,
+    ffn_up_b: Option<Vec<f32>>,
+    ffn_down_w: Vec<f32>,
+    ffn_down_b: Option<Vec<f32>>,
+}
+
+#[cfg(all(
+    feature = "with-kernels",
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(miri)
+))]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct DebertaCacheKey {
+    num_layers: usize,
+    hidden_dim: usize,
+    attn_dim: usize,
+    tensor_count: usize,
+    total_weight_bytes: usize,
+    lead_ptr: usize,
+    lead_len: usize,
+    lead_hash: u64,
+}
+
+#[cfg(all(
+    feature = "with-kernels",
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(miri)
+))]
+struct DebertaCachedModel {
+    layers: Vec<DebertaCachedLayer>,
+    final_norm: Option<(Vec<f32>, Option<Vec<f32>>)>,
+}
+
+#[cfg(all(
+    feature = "with-kernels",
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(miri)
+))]
+impl DebertaCachedModel {
+    fn copy_f32_checked(
+        view: &jero_core::TensorView<'_>,
+        expected_elems: usize,
+    ) -> Result<Option<Vec<f32>>, K3Error> {
+        if view.quant() != QuantType::F32 || view.num_elements() != expected_elems {
+            return Ok(None);
+        }
+        let raw = view.as_bytes();
+        let req = expected_elems * 4;
+        if raw.len() < req {
+            return Ok(None);
+        }
+        let mut out = vec![0.0_f32; expected_elems];
+        for (dst, chunk) in out.iter_mut().zip(raw[..req].chunks_exact(4)) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !v.is_finite() {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: view.name().to_owned(),
+                    offset: 0,
+                    byte_len: 4,
+                    buffer_len: raw.len(),
+                    reason: format!("non-finite F32 weight value {v}"),
+                });
+            }
+            *dst = v;
+        }
+        Ok(Some(out))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "extracts and caches DeBERTa layer projections, biases, and LayerNorm parameters"
+    )]
+    fn get_or_build(
+        weights: &dyn ModelWeights,
+        num_layers: usize,
+        hidden_dim: usize,
+        attn_dim: usize,
+    ) -> Result<Option<std::sync::Arc<Self>>, K3Error> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, OnceLock, RwLock};
+        static CACHE: OnceLock<RwLock<HashMap<DebertaCacheKey, Arc<DebertaCachedModel>>>> =
+            OnceLock::new();
+
+        let q0 = resolve_required_tensor(weights, &attn_q_candidates(0), "blk.0.attn_q.weight")?;
+        let raw0 = q0.as_bytes();
+        if q0.quant() != QuantType::F32 || raw0.len() < 16_384 {
+            return Ok(None);
+        }
+        let key = DebertaCacheKey {
+            num_layers,
+            hidden_dim,
+            attn_dim,
+            tensor_count: weights.tensor_count(),
+            total_weight_bytes: weights.total_weight_bytes(),
+            lead_ptr: raw0.as_ptr() as usize,
+            lead_len: raw0.len(),
+            lead_hash: sample_bytes_hash(raw0),
+        };
+        let map = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(guard) = map.read()
+            && let Some(hit) = guard.get(&key)
+        {
+            return Ok(Some(Arc::clone(hit)));
+        }
+
+        let mut layers = Vec::with_capacity(num_layers);
+        for layer in 0..num_layers {
+            let (attn_norm_w, attn_norm_b) = resolve_required_norm(
+                weights,
+                &attn_norm_candidates(layer),
+                &format!("blk.{layer}.attn_norm.weight"),
+                hidden_dim,
+            )?;
+            let q_w = resolve_required_tensor(
+                weights,
+                &attn_q_candidates(layer),
+                &format!("blk.{layer}.attn_q.weight"),
+            )?;
+            let k_w = resolve_required_tensor(
+                weights,
+                &attn_k_candidates(layer),
+                &format!("blk.{layer}.attn_k.weight"),
+            )?;
+            let v_w = resolve_required_tensor(
+                weights,
+                &attn_v_candidates(layer),
+                &format!("blk.{layer}.attn_v.weight"),
+            )?;
+            let out_w = resolve_required_tensor(
+                weights,
+                &attn_output_candidates(layer),
+                &format!("blk.{layer}.attn_output.weight"),
+            )?;
+            let ffn_up = resolve_required_tensor(
+                weights,
+                &ffn_up_candidates(layer),
+                &format!("blk.{layer}.ffn_up.weight"),
+            )?;
+            let ffn_down = resolve_required_tensor(
+                weights,
+                &ffn_down_candidates(layer),
+                &format!("blk.{layer}.ffn_down.weight"),
+            )?;
+            let ffn_dim = ffn_up
+                .num_elements()
+                .checked_div(hidden_dim)
+                .filter(|&d| d > 0)
+                .unwrap_or(hidden_dim.saturating_mul(4));
+            let Some(qv) = Self::copy_f32_checked(&q_w, attn_dim * hidden_dim)? else {
+                return Ok(None);
+            };
+            let Some(kv) = Self::copy_f32_checked(&k_w, attn_dim * hidden_dim)? else {
+                return Ok(None);
+            };
+            let Some(vv) = Self::copy_f32_checked(&v_w, attn_dim * hidden_dim)? else {
+                return Ok(None);
+            };
+            let Some(attn_out_w) = Self::copy_f32_checked(&out_w, hidden_dim * attn_dim)? else {
+                return Ok(None);
+            };
+            let Some(ffn_up_w) = Self::copy_f32_checked(&ffn_up, ffn_dim * hidden_dim)? else {
+                return Ok(None);
+            };
+            let Some(ffn_down_w) = Self::copy_f32_checked(&ffn_down, hidden_dim * ffn_dim)? else {
+                return Ok(None);
+            };
+            let mut qkv_w = Vec::with_capacity(3 * attn_dim * hidden_dim);
+            qkv_w.extend_from_slice(&qv);
+            qkv_w.extend_from_slice(&kv);
+            qkv_w.extend_from_slice(&vv);
+            let q_b = resolve_optional_bias(weights, q_w.name(), &[], attn_dim)?;
+            let k_b = resolve_optional_bias(weights, k_w.name(), &[], attn_dim)?;
+            let v_b = resolve_optional_bias(weights, v_w.name(), &[], attn_dim)?;
+            let qkv_b = match (q_b, k_b, v_b) {
+                (Some(qb), Some(kb), Some(vb)) => {
+                    let mut all = Vec::with_capacity(3 * attn_dim);
+                    all.extend_from_slice(&qb);
+                    all.extend_from_slice(&kb);
+                    all.extend_from_slice(&vb);
+                    Some(all)
+                }
+                _ => None,
+            };
+            let attn_out_b = resolve_optional_bias(weights, out_w.name(), &[], hidden_dim)?;
+            let (ffn_norm_w, ffn_norm_b) = resolve_required_norm(
+                weights,
+                &ffn_norm_candidates(layer),
+                &format!("blk.{layer}.ffn_norm.weight"),
+                hidden_dim,
+            )?;
+            let ffn_up_b = resolve_optional_bias(weights, ffn_up.name(), &[], ffn_dim)?;
+            let ffn_down_b = resolve_optional_bias(weights, ffn_down.name(), &[], hidden_dim)?;
+            layers.push(DebertaCachedLayer {
+                attn_norm_w,
+                attn_norm_b,
+                qkv_w,
+                qkv_b,
+                attn_out_w,
+                attn_out_b,
+                ffn_norm_w,
+                ffn_norm_b,
+                ffn_dim,
+                ffn_up_w,
+                ffn_up_b,
+                ffn_down_w,
+                ffn_down_b,
+            });
+        }
+        let final_norm = crate::weights::resolve_optional_norm(
+            weights,
+            &crate::weights::final_norm_candidates(),
+            hidden_dim,
+        )?;
+        let built = Arc::new(Self { layers, final_norm });
+        if let Ok(mut guard) = map.write() {
+            if guard.len() >= 4 {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&built));
+        }
+        Ok(Some(built))
+    }
+}
+
+#[cfg(all(
+    feature = "with-kernels",
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(miri)
+))]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "head_dim fits cleanly in f32 mantissa"
+)]
+fn deberta_split_qkv_and_attend(
+    qkv_b: Option<&[f32]>,
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rel_pos: &DebertaRelPosBuffers,
+    scratch: &mut DebertaLayerScratch,
+) -> Result<(), K3Error> {
+    let attn_dim = n_heads * head_dim;
+    let qkv_len = seq_len * attn_dim;
+    let row_w = 3 * attn_dim;
+    let qkv_buf = &scratch.qkv_buf[..seq_len * row_w];
+    for t in 0..seq_len {
+        let row = &qkv_buf[t * row_w..(t + 1) * row_w];
+        let qd = &mut scratch.q_buf[t * attn_dim..(t + 1) * attn_dim];
+        let kd = &mut scratch.k_buf[t * attn_dim..(t + 1) * attn_dim];
+        let vd = &mut scratch.v_buf[t * attn_dim..(t + 1) * attn_dim];
+        qd.copy_from_slice(&row[..attn_dim]);
+        kd.copy_from_slice(&row[attn_dim..2 * attn_dim]);
+        vd.copy_from_slice(&row[2 * attn_dim..row_w]);
+        if let Some(b) = qkv_b {
+            for (d, &bv) in qd.iter_mut().zip(&b[..attn_dim]) {
+                *d += bv;
+            }
+            for (d, &bv) in kd.iter_mut().zip(&b[attn_dim..2 * attn_dim]) {
+                *d += bv;
+            }
+            for (d, &bv) in vd.iter_mut().zip(&b[2 * attn_dim..row_w]) {
+                *d += bv;
+            }
+        }
+    }
+
+    let attn_scale = 1.0_f32 / (3.0_f32 * (head_dim as f32)).sqrt();
+    if !jero_kernels_rvv::deberta_disentangled_attention_prevalidated(
+        &mut scratch.attn_out_buf[..qkv_len],
+        &scratch.q_buf[..qkv_len],
+        &scratch.k_buf[..qkv_len],
+        &scratch.v_buf[..qkv_len],
+        &rel_pos.q_pos_buf,
+        &rel_pos.k_pos_buf,
+        &rel_pos.rel_pos_buckets,
+        rel_pos.min_bucket,
+        rel_pos.max_bucket,
+        seq_len,
+        n_heads,
+        head_dim,
+        attn_scale,
+    ) {
+        deberta_disentangled_attention_compat(
+            &mut scratch.attn_out_buf[..qkv_len],
+            &scratch.q_buf[..qkv_len],
+            &scratch.k_buf[..qkv_len],
+            &scratch.v_buf[..qkv_len],
+            &rel_pos.q_pos_buf,
+            &rel_pos.k_pos_buf,
+            &rel_pos.rel_pos_buckets,
+            seq_len,
+            n_heads,
+            head_dim,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "with-kernels",
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(miri)
+))]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss,
+    reason = "chains MPS DeBERTa-v3 post-attention + next QKV across layers"
+)]
+fn deberta_run_mps_chain(
+    cm: &DebertaCachedModel,
+    seq_len: usize,
+    hidden_dim: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rel_pos: &DebertaRelPosBuffers,
+    seq_hidden: &mut [f32],
+    scratch: &mut DebertaLayerScratch,
+) -> Result<bool, K3Error> {
+    let attn_dim = n_heads * head_dim;
+    let qkv_len = seq_len * attn_dim;
+    let fused_qkv_len = seq_len * 3 * attn_dim;
+    if seq_len <= 512 && head_dim <= 128 {
+        let attn_scale = 1.0_f32 / (3.0_f32 * (head_dim as f32)).sqrt();
+        let layer_refs: Vec<jero_kernels_rvv::DebertaMpsLayerRef<'_>> = cm
+            .layers
+            .iter()
+            .map(|l| jero_kernels_rvv::DebertaMpsLayerRef {
+                qkv_w: &l.qkv_w,
+                qkv_b: l.qkv_b.as_deref(),
+                attn_out_w: &l.attn_out_w,
+                attn_out_b: l.attn_out_b.as_deref(),
+                attn_norm_w: &l.attn_norm_w,
+                attn_norm_b: l.attn_norm_b.as_deref(),
+                ffn_dim: l.ffn_dim,
+                ffn_up_w: &l.ffn_up_w,
+                ffn_up_b: l.ffn_up_b.as_deref(),
+                ffn_down_w: &l.ffn_down_w,
+                ffn_down_b: l.ffn_down_b.as_deref(),
+                ffn_norm_w: &l.ffn_norm_w,
+                ffn_norm_b: l.ffn_norm_b.as_deref(),
+            })
+            .collect();
+        if jero_kernels_rvv::try_mps_deberta_all_layers(
+            seq_len,
+            hidden_dim,
+            n_heads,
+            head_dim,
+            DEBERTA_NORM_EPS,
+            attn_scale,
+            &rel_pos.q_pos_buf,
+            &rel_pos.k_pos_buf,
+            &rel_pos.rel_buckets_u32,
+            &layer_refs,
+            seq_hidden,
+        ) {
+            return Ok(true);
+        }
+    }
+    scratch.qkv_buf.resize(fused_qkv_len, 0.0_f32);
+    scratch.q_buf.resize(qkv_len, 0.0_f32);
+    scratch.k_buf.resize(qkv_len, 0.0_f32);
+    scratch.v_buf.resize(qkv_len, 0.0_f32);
+    scratch.attn_out_buf.resize(qkv_len, 0.0_f32);
+
+    if !jero_kernels_rvv::try_mps_deberta_qkv(
+        seq_len,
+        hidden_dim,
+        seq_hidden,
+        &cm.layers[0].qkv_w,
+        &mut scratch.qkv_buf[..fused_qkv_len],
+    ) {
+        return Ok(false);
+    }
+
+    let last_idx = cm.layers.len() - 1;
+    for (idx, layer) in cm.layers.iter().enumerate() {
+        deberta_split_qkv_and_attend(
+            layer.qkv_b.as_deref(),
+            seq_len,
+            n_heads,
+            head_dim,
+            rel_pos,
+            scratch,
+        )?;
+        let (next_qkv_w, out_buf): (Option<&[f32]>, &mut [f32]) = if idx < last_idx {
+            (
+                Some(cm.layers[idx + 1].qkv_w.as_slice()),
+                &mut scratch.qkv_buf[..fused_qkv_len],
+            )
+        } else {
+            (None, &mut *seq_hidden)
+        };
+        if !jero_kernels_rvv::try_mps_deberta_post_attn_and_next_qkv(
+            seq_len,
+            hidden_dim,
+            layer.ffn_dim,
+            DEBERTA_NORM_EPS,
+            &scratch.attn_out_buf[..qkv_len],
+            &layer.attn_out_w,
+            layer.attn_out_b.as_deref(),
+            &layer.attn_norm_w,
+            layer.attn_norm_b.as_deref(),
+            &layer.ffn_up_w,
+            layer.ffn_up_b.as_deref(),
+            &layer.ffn_down_w,
+            layer.ffn_down_b.as_deref(),
+            &layer.ffn_norm_w,
+            layer.ffn_norm_b.as_deref(),
+            next_qkv_w,
+            out_buf,
+        ) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(all(
+    feature = "with-kernels",
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(miri)
+))]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "executes one cached DeBERTa-v3 encoder layer across CPU/MPS paths"
+)]
+fn deberta_run_layer_cached(
+    layer: &DebertaCachedLayer,
+    seq_len: usize,
+    hidden_dim: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rel_pos: &DebertaRelPosBuffers,
+    seq_hidden: &mut [f32],
+    _weights: &dyn ModelWeights,
+    scratch: &mut DebertaLayerScratch,
+) -> Result<(), K3Error> {
+    let attn_dim = n_heads * head_dim;
+    let qkv_len = seq_len * attn_dim;
+    let fused_qkv_len = seq_len * 3 * attn_dim;
+    let hidden_len = seq_len * hidden_dim;
+    let ffn_len = seq_len * layer.ffn_dim;
+    scratch.qkv_buf.resize(fused_qkv_len, 0.0_f32);
+    scratch.q_buf.resize(qkv_len, 0.0_f32);
+    scratch.k_buf.resize(qkv_len, 0.0_f32);
+    scratch.v_buf.resize(qkv_len, 0.0_f32);
+    scratch.attn_out_buf.resize(qkv_len, 0.0_f32);
+    scratch.attn_proj_buf.resize(hidden_len, 0.0_f32);
+    scratch.ffn_up_buf.resize(ffn_len, 0.0_f32);
+    scratch.ffn_act_buf.resize(ffn_len, 0.0_f32);
+    scratch.ffn_down_buf.resize(hidden_len, 0.0_f32);
+
+    let qkv_buf = &mut scratch.qkv_buf[..fused_qkv_len];
+    if !jero_kernels_rvv::sgemm_nt_accelerate_prevalidated(
+        seq_len,
+        3 * attn_dim,
+        hidden_dim,
+        seq_hidden,
+        &layer.qkv_w,
+        qkv_buf,
+    ) {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "deberta-v3".to_owned(),
+            reason: "cached QKV Accelerate SGEMM failed".to_owned(),
+        });
+    }
+    deberta_split_qkv_and_attend(
+        layer.qkv_b.as_deref(),
+        seq_len,
+        n_heads,
+        head_dim,
+        rel_pos,
+        scratch,
+    )?;
+
+    let attn_proj_buf = &mut scratch.attn_proj_buf[..hidden_len];
+    if !jero_kernels_rvv::sgemm_nt_accelerate_prevalidated(
+        seq_len,
+        hidden_dim,
+        attn_dim,
+        &scratch.attn_out_buf[..qkv_len],
+        &layer.attn_out_w,
+        attn_proj_buf,
+    ) {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "deberta-v3".to_owned(),
+            reason: "cached attn_output Accelerate SGEMM failed".to_owned(),
+        });
+    }
+    deberta_add_bias_residual_layernorm_parallel(
+        seq_hidden,
+        attn_proj_buf,
+        layer.attn_out_b.as_deref(),
+        &layer.attn_norm_w,
+        layer.attn_norm_b.as_deref(),
+        seq_len,
+        hidden_dim,
+        DEBERTA_NORM_EPS,
+    );
+
+    let ffn_up_buf = &mut scratch.ffn_up_buf[..ffn_len];
+    let ffn_act_buf = &mut scratch.ffn_act_buf[..ffn_len];
+    let ffn_down_buf = &mut scratch.ffn_down_buf[..hidden_len];
+    if !jero_kernels_rvv::sgemm_nt_accelerate_prevalidated(
+        seq_len,
+        layer.ffn_dim,
+        hidden_dim,
+        seq_hidden,
+        &layer.ffn_up_w,
+        ffn_up_buf,
+    ) {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "deberta-v3".to_owned(),
+            reason: "cached ffn_up Accelerate SGEMM failed".to_owned(),
+        });
+    }
+    deberta_bias_gelu_parallel(
+        ffn_act_buf,
+        ffn_up_buf,
+        layer.ffn_up_b.as_deref(),
+        seq_len,
+        layer.ffn_dim,
+    );
+    if !jero_kernels_rvv::sgemm_nt_accelerate_prevalidated(
+        seq_len,
+        hidden_dim,
+        layer.ffn_dim,
+        ffn_act_buf,
+        &layer.ffn_down_w,
+        ffn_down_buf,
+    ) {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "deberta-v3".to_owned(),
+            reason: "cached ffn_down Accelerate SGEMM failed".to_owned(),
+        });
+    }
+    deberta_add_bias_residual_layernorm_parallel(
+        seq_hidden,
+        ffn_down_buf,
+        layer.ffn_down_b.as_deref(),
+        &layer.ffn_norm_w,
+        layer.ffn_norm_b.as_deref(),
+        seq_len,
+        hidden_dim,
+        DEBERTA_NORM_EPS,
+    );
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "with-kernels",
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(miri)
+))]
+fn deberta_bias_gelu_parallel(
+    out: &mut [f32],
+    input: &mut [f32],
+    bias: Option<&[f32]>,
+    seq_len: usize,
+    dim: usize,
+) {
+    let out_addr = out.as_mut_ptr() as usize;
+    let in_addr = input.as_mut_ptr() as usize;
+    let run_row = |t: usize| {
+        let off = t * dim;
+        // SAFETY: Each `t` accesses a strictly disjoint `[off..off + dim]` slice.
+        let src = unsafe { core::slice::from_raw_parts_mut((in_addr as *mut f32).add(off), dim) };
+        // SAFETY: Each `t` accesses a strictly disjoint `[off..off + dim]` slice.
+        let dst = unsafe { core::slice::from_raw_parts_mut((out_addr as *mut f32).add(off), dim) };
+        if let Some(b) = bias {
+            for (v, &bv) in src.iter_mut().zip(b.iter()) {
+                *v += bv;
+            }
+        }
+        jero_kernels_rvv::aarch64_m5::gelu_f32_neon(dst, src);
+    };
+    if seq_len.saturating_mul(dim) < 131_072 {
+        for t in 0..seq_len {
+            run_row(t);
+        }
+        return;
+    }
+    let rows_per_tile = seq_len.div_ceil(4).max(32);
+    let num_tiles = seq_len.div_ceil(rows_per_tile);
+    if num_tiles <= 1
+        || !jero_kernels_rvv::try_parallel_for_m5(num_tiles, |tile| {
+            let start = tile * rows_per_tile;
+            let end = (start + rows_per_tile).min(seq_len);
+            for t in start..end {
+                run_row(t);
+            }
+        })
+    {
+        for t in 0..seq_len {
+            run_row(t);
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "with-kernels",
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(miri)
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fused DeBERTa residual+bias+LayerNorm"
+)]
+fn deberta_add_bias_residual_layernorm_parallel(
+    seq_hidden: &mut [f32],
+    delta: &[f32],
+    delta_bias: Option<&[f32]>,
+    norm_w: &[f32],
+    norm_b: Option<&[f32]>,
+    seq_len: usize,
+    dim: usize,
+    eps: f32,
+) {
+    let h_addr = seq_hidden.as_mut_ptr() as usize;
+    let run_row = |t: usize| {
+        let off = t * dim;
+        // SAFETY: Each `t` modifies a strictly disjoint `[off..off + dim]` row.
+        let row = unsafe { core::slice::from_raw_parts_mut((h_addr as *mut f32).add(off), dim) };
+        let d_row = &delta[off..off + dim];
+        if let Some(b) = delta_bias {
+            for ((dst, &dv), &bv) in row.iter_mut().zip(d_row.iter()).zip(b.iter()) {
+                *dst += dv + bv;
+            }
+        } else {
+            for (dst, &dv) in row.iter_mut().zip(d_row.iter()) {
+                *dst += dv;
+            }
+        }
+        let mut stack_buf = [0.0_f32; 2048];
+        if dim <= stack_buf.len() {
+            let tmp = &mut stack_buf[..dim];
+            tmp.copy_from_slice(row);
+            jero_kernels_rvv::aarch64_m5::layernorm_f32_neon(row, tmp, Some(norm_w), norm_b, eps);
+        } else {
+            let tmp = row.to_vec();
+            jero_kernels_rvv::aarch64_m5::layernorm_f32_neon(row, &tmp, Some(norm_w), norm_b, eps);
+        }
+    };
+    if seq_len.saturating_mul(dim) < 262_144 {
+        for t in 0..seq_len {
+            run_row(t);
+        }
+        return;
+    }
+    let rows_per_tile = seq_len.div_ceil(4).max(32);
+    let num_tiles = seq_len.div_ceil(rows_per_tile);
+    if num_tiles <= 1
+        || !jero_kernels_rvv::try_parallel_for_m5(num_tiles, |tile| {
+            let start = tile * rows_per_tile;
+            let end = (start + rows_per_tile).min(seq_len);
+            for t in start..end {
+                run_row(t);
+            }
+        })
+    {
+        for t in 0..seq_len {
+            run_row(t);
+        }
+    }
+}
+
+#[derive(Default)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "scratch buffers explicitly use _buf suffix"
+)]
+struct DebertaLayerScratch {
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    qkv_buf: Vec<f32>,
+    q_buf: Vec<f32>,
+    k_buf: Vec<f32>,
+    v_buf: Vec<f32>,
+    attn_out_buf: Vec<f32>,
+    attn_proj_buf: Vec<f32>,
+    ffn_up_buf: Vec<f32>,
+    ffn_act_buf: Vec<f32>,
+    ffn_down_buf: Vec<f32>,
+}
+
+impl DebertaLayerScratch {
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "DeBERTa layer execution passes precomputed disentangled relative position buffers"
@@ -412,11 +1379,12 @@ fn deberta_run_layer(
     rel_pos: &DebertaRelPosBuffers,
     seq_hidden: &mut [f32],
     weights: &dyn ModelWeights,
+    scratch: &mut DebertaLayerScratch,
 ) -> Result<(), K3Error> {
     deberta_run_attention_sublayer(
-        layer, seq_len, hidden_dim, n_heads, head_dim, rel_pos, seq_hidden, weights,
+        layer, seq_len, hidden_dim, n_heads, head_dim, rel_pos, seq_hidden, weights, scratch,
     )?;
-    deberta_run_ffn_sublayer(layer, seq_len, hidden_dim, seq_hidden, weights)
+    deberta_run_ffn_sublayer(layer, seq_len, hidden_dim, seq_hidden, weights, scratch)
 }
 
 #[expect(
@@ -432,12 +1400,21 @@ fn deberta_run_attention_sublayer(
     rel_pos: &DebertaRelPosBuffers,
     seq_hidden: &mut [f32],
     weights: &dyn ModelWeights,
+    scratch: &mut DebertaLayerScratch,
 ) -> Result<(), K3Error> {
     let attn_dim = n_heads * head_dim;
-    let mut q_buf = vec![0.0_f32; seq_len * attn_dim];
-    let mut k_buf = vec![0.0_f32; seq_len * attn_dim];
-    let mut v_buf = vec![0.0_f32; seq_len * attn_dim];
-    let mut attn_out_buf = vec![0.0_f32; seq_len * attn_dim];
+    let qkv_len = seq_len * attn_dim;
+    let hidden_len = seq_len * hidden_dim;
+    scratch.q_buf.resize(qkv_len, 0.0_f32);
+    scratch.k_buf.resize(qkv_len, 0.0_f32);
+    scratch.v_buf.resize(qkv_len, 0.0_f32);
+    scratch.attn_out_buf.resize(qkv_len, 0.0_f32);
+    scratch.attn_proj_buf.resize(hidden_len, 0.0_f32);
+    let q_buf = &mut scratch.q_buf[..qkv_len];
+    let k_buf = &mut scratch.k_buf[..qkv_len];
+    let v_buf = &mut scratch.v_buf[..qkv_len];
+    let attn_out_buf = &mut scratch.attn_out_buf[..qkv_len];
+    let attn_proj_buf = &mut scratch.attn_proj_buf[..hidden_len];
 
     let (attn_norm_w, attn_norm_b) = resolve_required_norm(
         weights,
@@ -464,18 +1441,18 @@ fn deberta_run_attention_sublayer(
     let k_b = resolve_optional_bias(weights, k_w.name(), &[], attn_dim)?;
     let v_b = resolve_optional_bias(weights, v_w.name(), &[], attn_dim)?;
 
-    matmul_any(&mut q_buf, &q_w, seq_hidden, seq_len)?;
-    add_bias_seq_inplace(&mut q_buf, q_b.as_deref(), seq_len, attn_dim, q_w.name())?;
-    matmul_any(&mut k_buf, &k_w, seq_hidden, seq_len)?;
-    add_bias_seq_inplace(&mut k_buf, k_b.as_deref(), seq_len, attn_dim, k_w.name())?;
-    matmul_any(&mut v_buf, &v_w, seq_hidden, seq_len)?;
-    add_bias_seq_inplace(&mut v_buf, v_b.as_deref(), seq_len, attn_dim, v_w.name())?;
+    matmul_any(q_buf, &q_w, seq_hidden, seq_len)?;
+    add_bias_seq_inplace(q_buf, q_b.as_deref(), seq_len, attn_dim, q_w.name())?;
+    matmul_any(k_buf, &k_w, seq_hidden, seq_len)?;
+    add_bias_seq_inplace(k_buf, k_b.as_deref(), seq_len, attn_dim, k_w.name())?;
+    matmul_any(v_buf, &v_w, seq_hidden, seq_len)?;
+    add_bias_seq_inplace(v_buf, v_b.as_deref(), seq_len, attn_dim, v_w.name())?;
 
     deberta_disentangled_attention_compat(
-        &mut attn_out_buf,
-        &q_buf,
-        &k_buf,
-        &v_buf,
+        attn_out_buf,
+        q_buf,
+        k_buf,
+        v_buf,
         &rel_pos.q_pos_buf,
         &rel_pos.k_pos_buf,
         &rel_pos.rel_pos_buckets,
@@ -490,10 +1467,9 @@ fn deberta_run_attention_sublayer(
         &format!("blk.{layer}.attn_output.weight"),
     )?;
     let attn_out_b = resolve_optional_bias(weights, attn_out_w.name(), &[], hidden_dim)?;
-    let mut attn_proj_buf = vec![0.0_f32; seq_len * hidden_dim];
-    matmul_any(&mut attn_proj_buf, &attn_out_w, &attn_out_buf, seq_len)?;
+    matmul_any(attn_proj_buf, &attn_out_w, attn_out_buf, seq_len)?;
     add_bias_seq_inplace(
-        &mut attn_proj_buf,
+        attn_proj_buf,
         attn_out_b.as_deref(),
         seq_len,
         hidden_dim,
@@ -518,6 +1494,7 @@ fn deberta_run_ffn_sublayer(
     hidden_dim: usize,
     seq_hidden: &mut [f32],
     weights: &dyn ModelWeights,
+    scratch: &mut DebertaLayerScratch,
 ) -> Result<(), K3Error> {
     let ffn_dim = hidden_dim.saturating_mul(4);
     let (ffn_norm_w, ffn_norm_b) = resolve_required_norm(
@@ -544,22 +1521,27 @@ fn deberta_run_ffn_sublayer(
     )?;
     let ffn_down_b = resolve_optional_bias(weights, ffn_down_w.name(), &[], hidden_dim)?;
 
-    let mut ffn_up_buf = vec![0.0_f32; seq_len * actual_ffn_dim];
-    let mut ffn_act_buf = vec![0.0_f32; seq_len * actual_ffn_dim];
-    let mut ffn_down_buf = vec![0.0_f32; seq_len * hidden_dim];
+    let ffn_len = seq_len * actual_ffn_dim;
+    let hidden_len = seq_len * hidden_dim;
+    scratch.ffn_up_buf.resize(ffn_len, 0.0_f32);
+    scratch.ffn_act_buf.resize(ffn_len, 0.0_f32);
+    scratch.ffn_down_buf.resize(hidden_len, 0.0_f32);
+    let ffn_up_buf = &mut scratch.ffn_up_buf[..ffn_len];
+    let ffn_act_buf = &mut scratch.ffn_act_buf[..ffn_len];
+    let ffn_down_buf = &mut scratch.ffn_down_buf[..hidden_len];
 
-    matmul_any(&mut ffn_up_buf, &ffn_up_w, seq_hidden, seq_len)?;
+    matmul_any(ffn_up_buf, &ffn_up_w, seq_hidden, seq_len)?;
     add_bias_seq_inplace(
-        &mut ffn_up_buf,
+        ffn_up_buf,
         ffn_up_b.as_deref(),
         seq_len,
         actual_ffn_dim,
         ffn_up_w.name(),
     )?;
-    gelu_compat(&mut ffn_act_buf, &ffn_up_buf)?;
-    matmul_any(&mut ffn_down_buf, &ffn_down_w, &ffn_act_buf, seq_len)?;
+    gelu_compat(ffn_act_buf, ffn_up_buf)?;
+    matmul_any(ffn_down_buf, &ffn_down_w, ffn_act_buf, seq_len)?;
     add_bias_seq_inplace(
-        &mut ffn_down_buf,
+        ffn_down_buf,
         ffn_down_b.as_deref(),
         seq_len,
         hidden_dim,
